@@ -1096,6 +1096,7 @@
     $('audioEl').load();
     if (state.sourceAvailable) $('audioEl').currentTime = 0;
     $('renderBtn').disabled = !state.sourceAvailable;
+    if ($('record3dBtn')) $('record3dBtn').disabled = !state.sourceAvailable;
     $('timeTotal').textContent = fmtTime(full.duration_s || summary.duration_s);
     $('stageStatus').textContent = 'READY';
     $('stageStatus').classList.remove('playing');
@@ -1313,10 +1314,125 @@
     }
   }
 
-  function showVideoModal(url) {
+  let active3dRecorder = null;
+  let sharedAudioCapture = null;
+
+  function _getAudioCaptureTracks(audio) {
+    try {
+      if (typeof audio.captureStream === 'function') {
+        const s = audio.captureStream();
+        if (s && s.getAudioTracks().length) return s.getAudioTracks();
+      } else if (typeof audio.mozCaptureStream === 'function') {
+        const s = audio.mozCaptureStream();
+        if (s && s.getAudioTracks().length) return s.getAudioTracks();
+      }
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (AC && !sharedAudioCapture) {
+        const ctx = new AC();
+        const src = ctx.createMediaElementSource(audio);
+        const dest = ctx.createMediaStreamDestination();
+        src.connect(ctx.destination);
+        src.connect(dest);
+        sharedAudioCapture = { ctx, dest };
+      }
+      if (sharedAudioCapture) {
+        if (sharedAudioCapture.ctx.state === 'suspended') sharedAudioCapture.ctx.resume();
+        return sharedAudioCapture.dest.stream.getAudioTracks();
+      }
+    } catch {
+      // Fallback to video-only capture if audio capture is unavailable
+    }
+    return [];
+  }
+
+  async function record3dVideo() {
+    if (active3dRecorder && active3dRecorder.state === 'recording') {
+      active3dRecorder.stop();
+      return;
+    }
+    if (!state.job) {
+      toast('Generate a choreography before recording.', true);
+      return;
+    }
+    if (!state.sourceAvailable) {
+      toast('This job has no retained source audio, so 3D video recording is unavailable.', true);
+      return;
+    }
+    const canvas = window.NrityaDancer3D && typeof window.NrityaDancer3D.getCanvas === 'function'
+      ? window.NrityaDancer3D.getCanvas()
+      : null;
+    if (!canvas || typeof canvas.captureStream !== 'function' || typeof MediaRecorder === 'undefined') {
+      toast('3D canvas recording is not supported in this browser — use Export MP4.', true);
+      return;
+    }
+
+    const btn = $('record3dBtn');
+    const audio = $('audioEl');
+    const prevLoop = $('loopToggle').getAttribute('aria-pressed') === 'true';
+    $('loopToggle').setAttribute('aria-pressed', 'false');
+
+    const stream = new MediaStream();
+    const vStream = canvas.captureStream(30);
+    vStream.getVideoTracks().forEach((t) => stream.addTrack(t));
+    _getAudioCaptureTracks(audio).forEach((t) => stream.addTrack(t));
+
+    const mimeCandidates = [
+      'video/mp4;codecs=avc1,mp4a.40.2',
+      'video/webm;codecs=vp9,opus',
+      'video/webm;codecs=vp8,opus',
+      'video/webm',
+    ];
+    const mimeType = mimeCandidates.find((m) => MediaRecorder.isTypeSupported(m)) || '';
+    const chunks = [];
+    const rec = mimeType ? new MediaRecorder(stream, { mimeType, videoBitsPerSecond: 6000000 }) : new MediaRecorder(stream);
+    active3dRecorder = rec;
+
+    btn.textContent = 'Stop Recording';
+    toast('Recording live 3D WebGL stage… click Stop Recording anytime to save.');
+
+    const finishCleanup = () => {
+      active3dRecorder = null;
+      btn.textContent = 'Record 3D Video';
+      $('loopToggle').setAttribute('aria-pressed', String(prevLoop));
+      audio.removeEventListener('ended', onEnded);
+      vStream.getTracks().forEach((t) => t.stop());
+    };
+    const onEnded = () => {
+      if (rec.state === 'recording') rec.stop();
+    };
+
+    rec.ondataavailable = (ev) => { if (ev.data && ev.data.size > 0) chunks.push(ev.data); };
+    rec.onstop = () => {
+      finishCleanup();
+      if (!chunks.length) {
+        toast('No 3D video frames captured.', true);
+        return;
+      }
+      const ext = (rec.mimeType || mimeType || '').includes('mp4') ? 'mp4' : 'webm';
+      const blob = new Blob(chunks, { type: rec.mimeType || mimeType || 'video/webm' });
+      const url = URL.createObjectURL(blob);
+      showVideoModal(url, `Live 3D WebGL stage recording (${ext.toUpperCase()}) · click below to save.`, `nritya-3d-${state.job.job_id}.${ext}`);
+    };
+
+    audio.pause();
+    audio.currentTime = 0;
+    audio.addEventListener('ended', onEnded);
+    rec.start(250);
+    try {
+      await audio.play();
+    } catch (err) {
+      if (rec.state === 'recording') rec.stop();
+      toast(`Could not start playback for recording: ${err.message}`, true);
+    }
+  }
+
+  function showVideoModal(url, caption = 'First 45 seconds · rendered from the planned pose frames with the original audio.', downloadName = null) {
     const overlay = document.createElement('div');
     overlay.className = 'video-modal';
-    overlay.innerHTML = `<div class="video-modal-inner"><div class="video-modal-head"><strong>Exported animation</strong><button type="button" aria-label="Close">×</button></div><video controls autoplay playsinline src="${url}"></video><p class="muted">First 45 seconds · rendered from the planned pose frames with the original audio.</p></div>`;
+    const dlHtml = downloadName
+      ? `<a class="btn btn-small" href="${url}" download="${downloadName}" style="margin-top:8px;display:inline-flex">Download ${downloadName}</a>`
+      : '';
+    overlay.innerHTML = `<div class="video-modal-inner"><div class="video-modal-head"><strong>Exported animation</strong><button type="button" aria-label="Close">×</button></div><video controls autoplay playsinline src="${url}"></video><p class="muted">${caption}</p>${dlHtml}</div>`;
     overlay.querySelector('button').addEventListener('click', () => overlay.remove());
     overlay.addEventListener('click', (e) => { if (e.target === overlay) overlay.remove(); });
     document.body.appendChild(overlay);
@@ -1460,6 +1576,7 @@
       const on = e.currentTarget.getAttribute('aria-pressed') === 'true';
       e.currentTarget.setAttribute('aria-pressed', String(!on));
     });
+    if ($('record3dBtn')) $('record3dBtn').addEventListener('click', record3dVideo);
     $('renderBtn').addEventListener('click', exportMp4);
     $('downloadBtn').addEventListener('click', downloadJson);
 

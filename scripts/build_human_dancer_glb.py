@@ -73,9 +73,11 @@ BONE_DEFS: list[tuple[str, str | None, list[float]]] = [
     ("thigh_L", "hips", [0.095, 0.840, 0.0]),
     ("shin_L", "thigh_L", [0.095, 0.455, 0.005]),
     ("foot_L", "shin_L", [0.095, 0.075, -0.010]),
+    ("toe_L", "foot_L", [0.095, 0.018, 0.068]),
     ("thigh_R", "hips", [-0.095, 0.840, 0.0]),
     ("shin_R", "thigh_R", [-0.095, 0.455, 0.005]),
     ("foot_R", "shin_R", [-0.095, 0.075, -0.010]),
+    ("toe_R", "foot_R", [-0.095, 0.018, 0.068]),
 ]
 
 
@@ -1080,7 +1082,13 @@ def build_all_parts() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
             v_range=(0.15, 0.65), nu=16,
         ))
         foot_pts = [np.array([sx * 0.095, 0.058, -0.025]), np.array([sx * 0.095, 0.035, 0.020]), np.array([sx * 0.095, 0.020, 0.072]), np.array([sx * 0.095, 0.014, 0.116])]
-        skin_body.add(*_loft_chain(foot_pts, [0.030, 0.032, 0.035, 0.026], [0.025, 0.026, 0.019, 0.012], [[(f"foot_{side}", 1.0)] for _ in range(4)], v_range=(0.55, 0.98), nu=16, cap_start=True, cap_end=True))
+        foot_bw = [
+            [(f"foot_{side}", 1.0)],
+            [(f"foot_{side}", 0.90), (f"toe_{side}", 0.10)],
+            [(f"foot_{side}", 0.45), (f"toe_{side}", 0.55)],
+            [(f"toe_{side}", 1.0)],
+        ]
+        skin_body.add(*_loft_chain(foot_pts, [0.030, 0.032, 0.035, 0.026], [0.025, 0.026, 0.019, 0.012], foot_bw, v_range=(0.55, 0.98), nu=16, cap_start=True, cap_end=True))
 
     # F. Central Pleated Visiri Fan with Spring-Bone Lower Hem (visiri_L / visiri_C / visiri_R)
     fan_cols, fan_rows = 37, 20

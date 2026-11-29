@@ -12,6 +12,7 @@ from app.motion.extractor import ARKIT_BLENDSHAPE_NAMES  # noqa: E402
 from app.motion.refiner import (  # noqa: E402
     LIMB_BONE_PAIRS,
     ConditionalMotionRefinerNet,
+    JointChoreoTransformerNet,
     MotionRefiner,
     compute_beat_phase_curve,
     project_limb_lengths,
@@ -51,6 +52,15 @@ def test_beat_phase_and_refiner_forward_shape():
     a = torch.zeros((2, 48), dtype=torch.long)
     out = net(p, c, a)
     assert tuple(out.shape) == (2, 48, 99)
+
+    jnet = JointChoreoTransformerNet(num_adavus=20)
+    h = torch.zeros((2, 48, 126), dtype=torch.float32)
+    f = torch.zeros((2, 48, 52), dtype=torch.float32)
+    c8 = torch.zeros((2, 48, 8), dtype=torch.float32)
+    dp, dh, df = jnet(p, h, f, c8, a)
+    assert tuple(dp.shape) == (2, 48, 99)
+    assert tuple(dh.shape) == (2, 48, 126)
+    assert tuple(df.shape) == (2, 48, 52)
 
 
 def test_motion_refiner_refine_sequence_end_to_end():

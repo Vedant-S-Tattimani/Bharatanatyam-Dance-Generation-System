@@ -26,7 +26,8 @@ LIMB_BONE_PAIRS: tuple[tuple[int, int], ...] = (
     (24, 26), (26, 28),  # right thigh, shin
 )
 UPPER_BODY_JOINTS = (0, 2, 5, 7, 8, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22)
-MODEL_VERSION = "nritya-cond-refiner-v1"
+MODEL_VERSION_V1 = "nritya-cond-refiner-v1"
+MODEL_VERSION = "nritya-cond-refiner-v2"
 
 
 class ConditionalMotionRefinerNet(nn.Module):
@@ -91,6 +92,84 @@ class ConditionalMotionRefinerNet(nn.Module):
         return delta
 
 
+class JointChoreoTransformerNet(nn.Module):
+    """
+    Hybrid Dilated Temporal Conv + Transformer Self-Attention conditional model.
+
+    Jointly refines body landmarks (99 dims), articulated left/right hands (126 dims),
+    and 52-channel ARKit facial blendshapes (52 dims) conditioned on musical beat phase,
+    phrase energy, tempo, boundary mask, modality availability, and adavu class.
+    """
+
+    def __init__(
+        self,
+        num_adavus: int = 24,
+        pose_dim: int = 99,
+        hand_dim: int = 126,
+        arkit_dim: int = 52,
+        cond_dim: int = 8,
+        emb_dim: int = 24,
+        hidden_dim: int = 192,
+        nhead: int = 4,
+        num_layers: int = 2,
+    ) -> None:
+        super().__init__()
+        self.adavu_emb = nn.Embedding(num_adavus, emb_dim)
+        in_ch = pose_dim + hand_dim + arkit_dim + cond_dim + emb_dim
+        self.in_proj = nn.Sequential(
+            nn.Conv1d(in_ch, hidden_dim, kernel_size=3, padding=1),
+            nn.GroupNorm(8, hidden_dim),
+            nn.SiLU(),
+        )
+        self.conv_blocks = nn.ModuleList([
+            ConditionalMotionRefinerNet._res_block(hidden_dim, dilation=1),
+            ConditionalMotionRefinerNet._res_block(hidden_dim, dilation=2),
+            ConditionalMotionRefinerNet._res_block(hidden_dim, dilation=4),
+        ])
+        enc_layer = nn.TransformerEncoderLayer(
+            d_model=hidden_dim,
+            nhead=nhead,
+            dim_feedforward=hidden_dim * 2,
+            dropout=0.1,
+            activation="gelu",
+            batch_first=True,
+            norm_first=True,
+        )
+        self.transformer = nn.TransformerEncoder(enc_layer, num_layers=num_layers, enable_nested_tensor=False)
+        self.pose_head = nn.Sequential(nn.Linear(hidden_dim, hidden_dim // 2), nn.SiLU(), nn.Linear(hidden_dim // 2, pose_dim))
+        self.hand_head = nn.Sequential(nn.Linear(hidden_dim, hidden_dim // 2), nn.SiLU(), nn.Linear(hidden_dim // 2, hand_dim))
+        self.arkit_head = nn.Sequential(nn.Linear(hidden_dim, hidden_dim // 2), nn.SiLU(), nn.Linear(hidden_dim // 2, arkit_dim))
+        for head in (self.pose_head, self.hand_head, self.arkit_head):
+            nn.init.zeros_(head[-1].weight)
+            nn.init.zeros_(head[-1].bias)
+
+    @staticmethod
+    def _sinusoidal_pe(seq_len: int, d_model: int, device: torch.device) -> torch.Tensor:
+        pos = torch.arange(seq_len, device=device, dtype=torch.float32).unsqueeze(1)
+        div = torch.exp(torch.arange(0, d_model, 2, device=device, dtype=torch.float32) * (-math.log(10000.0) / d_model))
+        pe = torch.zeros(1, seq_len, d_model, device=device, dtype=torch.float32)
+        pe[0, :, 0::2] = torch.sin(pos * div)
+        pe[0, :, 1::2] = torch.cos(pos * div)
+        return pe
+
+    def forward(
+        self,
+        pose_seq: torch.Tensor,
+        hand_seq: torch.Tensor,
+        arkit_seq: torch.Tensor,
+        cond_seq: torch.Tensor,
+        adavu_ids: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        emb = self.adavu_emb(adavu_ids)
+        x = torch.cat([pose_seq, hand_seq, arkit_seq, cond_seq, emb], dim=-1).transpose(1, 2)
+        h = self.in_proj(x)
+        for blk in self.conv_blocks:
+            h = torch.nn.functional.silu(h + blk(h))
+        seq = h.transpose(1, 2) + self._sinusoidal_pe(pose_seq.shape[1], h.shape[1], pose_seq.device)
+        seq = self.transformer(seq)
+        return self.pose_head(seq), self.hand_head(seq), self.arkit_head(seq)
+
+
 def compute_beat_phase_curve(times_s: np.ndarray, beat_times_s: list[float] | np.ndarray) -> np.ndarray:
     """Compute continuous [0, 1) phase within current beat interval for each timestamp."""
     if len(beat_times_s) < 2:
@@ -126,7 +205,8 @@ class MotionRefiner:
         self.load_error: str | None = None
         self.adavu_vocab: dict[str, int] = {"<unk>": 0}
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        self.model: ConditionalMotionRefinerNet | None = None
+        self.model: nn.Module | None = None
+        self.model_type = "joint_transformer_v2"
         self.metrics: dict[str, Any] = {}
 
         if model_path is None or meta_path is None:
@@ -139,15 +219,29 @@ class MotionRefiner:
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
             self.adavu_vocab = {str(k): int(v) for k, v in meta.get("adavu_vocab", {"<unk>": 0}).items()}
             self.version = str(meta.get("version", MODEL_VERSION))
+            self.model_type = str(meta.get("model_type", "cond_refiner_v1"))
             self.metrics = dict(meta.get("metrics", {}))
             cfg = meta.get("model_config", {})
-            net = ConditionalMotionRefinerNet(
-                num_adavus=int(cfg.get("num_adavus", max(len(self.adavu_vocab), 24))),
-                pose_dim=int(cfg.get("pose_dim", 99)),
-                cond_dim=int(cfg.get("cond_dim", 5)),
-                emb_dim=int(cfg.get("emb_dim", 16)),
-                hidden_dim=int(cfg.get("hidden_dim", 128)),
-            )
+            if self.model_type == "joint_transformer_v2":
+                net: nn.Module = JointChoreoTransformerNet(
+                    num_adavus=int(cfg.get("num_adavus", max(len(self.adavu_vocab), 24))),
+                    pose_dim=int(cfg.get("pose_dim", 99)),
+                    hand_dim=int(cfg.get("hand_dim", 126)),
+                    arkit_dim=int(cfg.get("arkit_dim", 52)),
+                    cond_dim=int(cfg.get("cond_dim", 8)),
+                    emb_dim=int(cfg.get("emb_dim", 24)),
+                    hidden_dim=int(cfg.get("hidden_dim", 192)),
+                    nhead=int(cfg.get("nhead", 4)),
+                    num_layers=int(cfg.get("num_layers", 2)),
+                )
+            else:
+                net = ConditionalMotionRefinerNet(
+                    num_adavus=int(cfg.get("num_adavus", max(len(self.adavu_vocab), 24))),
+                    pose_dim=int(cfg.get("pose_dim", 99)),
+                    cond_dim=int(cfg.get("cond_dim", 5)),
+                    emb_dim=int(cfg.get("emb_dim", 16)),
+                    hidden_dim=int(cfg.get("hidden_dim", 128)),
+                )
             state = torch.load(str(model_path), map_location=self.device, weights_only=True)
             net.load_state_dict(state)
             net.to(self.device)
@@ -194,16 +288,21 @@ class MotionRefiner:
                 w = math.cos(((k - bi) / 9.0) * (math.pi * 0.5)) ** 2
                 b_mask[k] = max(b_mask[k], float(w))
 
-        cond = np.stack(
-            [
-                np.sin(2.0 * math.pi * phases),
-                np.cos(2.0 * math.pi * phases),
-                np.clip(en, 0.0, 1.0).astype(np.float32),
-                np.full(n, float(np.clip(song_bpm / 120.0, 0.4, 2.2)), dtype=np.float32),
-                b_mask,
-            ],
-            axis=-1,
-        ).astype(np.float32)
+        hands = np.zeros((n, 2, 21, 3), dtype=np.float32)
+        has_lh = np.zeros(n, dtype=np.float32)
+        has_rh = np.zeros(n, dtype=np.float32)
+        arkit = np.zeros((n, 52), dtype=np.float32)
+        has_face = np.zeros(n, dtype=np.float32)
+        for i, fr in enumerate(frames):
+            if fr.get("left_hand_rel") is not None:
+                hands[i, 0] = np.asarray(fr["left_hand_rel"], dtype=np.float32)
+                has_lh[i] = 1.0
+            if fr.get("right_hand_rel") is not None:
+                hands[i, 1] = np.asarray(fr["right_hand_rel"], dtype=np.float32)
+                has_rh[i] = 1.0
+            if fr.get("face_arkit") is not None:
+                arkit[i] = np.asarray(fr["face_arkit"], dtype=np.float32)
+                has_face[i] = 1.0
 
         unk = self.adavu_vocab.get("<unk>", 0)
         adavu_ids = np.array(
@@ -211,11 +310,45 @@ class MotionRefiner:
             dtype=np.int64,
         )
 
+        delta_hand = None
+        delta_arkit = None
         with torch.no_grad():
             p_t = torch.from_numpy(poses.reshape(1, n, 99)).to(self.device)
-            c_t = torch.from_numpy(cond.reshape(1, n, 5)).to(self.device)
             a_t = torch.from_numpy(adavu_ids.reshape(1, n)).to(self.device)
-            delta = self.model(p_t, c_t, a_t).cpu().numpy().reshape(n, 33, 3)
+            if self.model_type == "joint_transformer_v2":
+                cond = np.stack(
+                    [
+                        np.sin(2.0 * math.pi * phases),
+                        np.cos(2.0 * math.pi * phases),
+                        np.clip(en, 0.0, 1.0).astype(np.float32),
+                        np.full(n, float(np.clip(song_bpm / 120.0, 0.4, 2.2)), dtype=np.float32),
+                        b_mask,
+                        has_lh,
+                        has_rh,
+                        has_face,
+                    ],
+                    axis=-1,
+                ).astype(np.float32)
+                h_t = torch.from_numpy(hands.reshape(1, n, 126)).to(self.device)
+                f_t = torch.from_numpy(arkit.reshape(1, n, 52)).to(self.device)
+                c_t = torch.from_numpy(cond.reshape(1, n, 8)).to(self.device)
+                d_p, d_h, d_f = self.model(p_t, h_t, f_t, c_t, a_t)
+                delta = d_p.cpu().numpy().reshape(n, 33, 3)
+                delta_hand = d_h.cpu().numpy().reshape(n, 2, 21, 3)
+                delta_arkit = d_f.cpu().numpy().reshape(n, 52)
+            else:
+                cond = np.stack(
+                    [
+                        np.sin(2.0 * math.pi * phases),
+                        np.cos(2.0 * math.pi * phases),
+                        np.clip(en, 0.0, 1.0).astype(np.float32),
+                        np.full(n, float(np.clip(song_bpm / 120.0, 0.4, 2.2)), dtype=np.float32),
+                        b_mask,
+                    ],
+                    axis=-1,
+                ).astype(np.float32)
+                c_t = torch.from_numpy(cond.reshape(1, n, 5)).to(self.device)
+                delta = self.model(p_t, c_t, a_t).cpu().numpy().reshape(n, 33, 3)
 
         # Gate refinement strongly at phrase joins + crisp beat accents, zeroing lower ankle slip
         beat_pulse = np.exp(-((np.minimum(phases, 1.0 - phases)) / 0.14) ** 2).astype(np.float32)
@@ -231,6 +364,16 @@ class MotionRefiner:
         mean_delta = float(np.mean(np.linalg.norm(refined - poses, axis=-1)))
         for idx, fr in enumerate(frames):
             fr["pose_world"] = np.round(refined[idx], 4).tolist()
+            if delta_hand is not None:
+                if has_lh[idx] > 0.5:
+                    lh_ref = hands[idx, 0] + np.clip(delta_hand[idx, 0], -0.04, 0.04) * weight_curve[idx]
+                    fr["left_hand_rel"] = np.round(lh_ref, 4).tolist()
+                if has_rh[idx] > 0.5:
+                    rh_ref = hands[idx, 1] + np.clip(delta_hand[idx, 1], -0.04, 0.04) * weight_curve[idx]
+                    fr["right_hand_rel"] = np.round(rh_ref, 4).tolist()
+            if delta_arkit is not None and has_face[idx] > 0.5:
+                fk_ref = np.clip(arkit[idx] + np.clip(delta_arkit[idx], -0.15, 0.15) * weight_curve[idx], 0.0, 1.0)
+                fr["face_arkit"] = np.round(fk_ref, 3).tolist()
 
         return {
             "applied": True,
@@ -238,5 +381,6 @@ class MotionRefiner:
             "device": str(self.device),
             "mean_delta_torso_units": round(mean_delta, 5),
             "refined_frames": n,
+            "joint_hands_and_arkit": bool(delta_hand is not None),
         }
 

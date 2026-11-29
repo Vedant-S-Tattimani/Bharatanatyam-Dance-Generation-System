@@ -28,10 +28,15 @@ const REST_POS = {
   thigh_L: new THREE.Vector3(0.095, 0.840, 0.0),
   shin_L: new THREE.Vector3(0.095, 0.455, 0.005),
   foot_L: new THREE.Vector3(0.095, 0.075, -0.010),
+  toe_L: new THREE.Vector3(0.095, 0.018, 0.068),
   thigh_R: new THREE.Vector3(-0.095, 0.840, 0.0),
   shin_R: new THREE.Vector3(-0.095, 0.455, 0.005),
   foot_R: new THREE.Vector3(-0.095, 0.075, -0.010),
+  toe_R: new THREE.Vector3(-0.095, 0.018, 0.068),
 };
+
+const REST_THIGH_LEN = REST_POS.thigh_L.distanceTo(REST_POS.shin_L);
+const REST_SHIN_LEN = REST_POS.shin_L.distanceTo(REST_POS.foot_L);
 
 const FINGER_CHAINS = [
   ['thumb', [1, 2, 3, 4]],
@@ -94,6 +99,10 @@ let prevFootRY = 0;
 let stampPulseL = 0;
 let stampPulseR = 0;
 let lastFrameTime = 0;
+const footLock = {
+  L: { locked: false, x: 0.095, z: -0.010 },
+  R: { locked: false, x: -0.095, z: -0.010 },
+};
 
 const tmpVecA = new THREE.Vector3();
 const tmpVecB = new THREE.Vector3();
@@ -149,6 +158,31 @@ const REST_BASIS = {
   thighR: makeRestBasis('thigh_R', 'shin_R', Z_AXIS),
   shinR: makeRestBasis('shin_R', 'foot_R', Z_AXIS),
 };
+
+function solveTwoBoneLegIK(hipPos, ankleTarget, thighLen, shinLen, poleDir) {
+  const toAnkle = new THREE.Vector3().subVectors(ankleTarget, hipPos);
+  const rawLen = toAnkle.length();
+  const minLen = Math.max(0.14, Math.abs(thighLen - shinLen) + 0.02);
+  const maxLen = thighLen + shinLen - 0.004;
+  const dist = clamp(rawLen, minLen, maxLen);
+  const dir = rawLen > 1e-5 ? toAnkle.multiplyScalar(1 / rawLen) : new THREE.Vector3(0, -1, 0);
+
+  const cosA = clamp((thighLen * thighLen + dist * dist - shinLen * shinLen) / (2 * thighLen * dist), -1, 1);
+  const sinA = Math.sqrt(Math.max(0, 1 - cosA * cosA));
+
+  // Orthogonal bend direction in the knee-turnout plane
+  const bendDir = poleDir.clone().addScaledVector(dir, -poleDir.dot(dir));
+  if (bendDir.lengthSq() < 1e-5) {
+    bendDir.set(0, 0, 1).addScaledVector(dir, -dir.z);
+  }
+  if (bendDir.lengthSq() > 1e-6) bendDir.normalize();
+
+  const kneePos = hipPos.clone()
+    .addScaledVector(dir, thighLen * cosA)
+    .addScaledVector(bendDir, thighLen * sinA);
+  const resolvedAnkle = hipPos.clone().addScaledVector(dir, dist);
+  return { kneePos, anklePos: resolvedAnkle };
+}
 
 function setBoneWorldQuaternion(bone, qWorld) {
   if (!bone) return;
@@ -206,8 +240,10 @@ function buildStageFloor() {
 
   const discGeo = new THREE.CircleGeometry(1.22, 64);
   discGeo.rotateX(-Math.PI / 2);
-  const discMat = new THREE.MeshStandardMaterial({ color: 0x3b2116, roughness: 0.42, metalness: 0.12 });
-  floorGroup.add(new THREE.Mesh(discGeo, discMat));
+  const discMat = new THREE.MeshStandardMaterial({ color: 0x3b2116, roughness: 0.48, metalness: 0.10 });
+  const discMesh = new THREE.Mesh(discGeo, discMat);
+  discMesh.receiveShadow = true;
+  floorGroup.add(discMesh);
 
   const ringGeo = new THREE.RingGeometry(0.84, 0.865, 64);
   ringGeo.rotateX(-Math.PI / 2);
@@ -643,26 +679,66 @@ function updateGlbSkeleton(rig, extracted, frame, opts) {
     updateHandRigBones(bones, sideTag, pts[wIdx], pts[idxPt], pts[pkPt], frame[relKey]);
   }
 
-  // 5. Legs (with knee-pole stabilization for authentic Bharatanatyam Aramandi turnout!)
+  // 5. Legs (Two-Bone Analytic IK + Stance Foot-Lock + Metatarsal Toe-Ball Flexion)
+  const flRaw = Number(frame.foot_l_y);
+  const frRaw = Number(frame.foot_r_y);
+  const groundFlags = {
+    L: Number.isFinite(flRaw) ? flRaw <= 0.085 : (pts[27].y <= pts[28].y + 0.03),
+    R: Number.isFinite(frRaw) ? frRaw <= 0.085 : (pts[28].y <= pts[27].y + 0.03),
+  };
+
   for (const [sideTag, hIdx, kIdx, aIdx, fIdx] of [
     ['L', 23, 25, 27, 31],
     ['R', 24, 26, 28, 32],
   ]) {
-    const thighVec = pts[kIdx].clone().sub(pts[hIdx]);
-    const shinVec = pts[aIdx].clone().sub(pts[kIdx]);
-    // Knee pole points out in the knee-turnout direction blended with pelvisFwd
+    const thighBone = bones[`thigh_${sideTag}`];
+    const shinBone = bones[`shin_${sideTag}`];
+    const footBone = bones[`foot_${sideTag}`];
+    const toeBone = bones[`toe_${sideTag}`];
+
     let kneePole = new THREE.Vector3(pts[kIdx].x - pts[hIdx].x, 0, Math.max(0.18, pts[kIdx].z - pts[hIdx].z));
     if (kneePole.lengthSq() < 1e-4) kneePole.copy(pelvisFwd);
     else kneePole.normalize();
 
-    aimLimbBone(bones[`thigh_${sideTag}`], REST_BASIS[`thigh${sideTag}`], pts[hIdx], pts[kIdx], kneePole);
-    aimLimbBone(bones[`shin_${sideTag}`], REST_BASIS[`shin${sideTag}`], pts[kIdx], pts[aIdx], kneePole);
+    const hipWorld = tmpWorldPos;
+    if (thighBone) thighBone.getWorldPosition(hipWorld);
+    else hipWorld.copy(pts[hIdx]);
 
-    const footBone = bones[`foot_${sideTag}`];
+    const ankleTarget = pts[aIdx].clone();
+    const lock = footLock[sideTag];
+    const isGrounded = groundFlags[sideTag];
+    if (isGrounded) {
+      if (!lock.locked) {
+        lock.locked = true;
+        lock.x = ankleTarget.x;
+        lock.z = ankleTarget.z;
+      } else {
+        const slipDist = Math.hypot(ankleTarget.x - lock.x, ankleTarget.z - lock.z);
+        // Absorb minor MediaPipe jitter while allowing genuine steps (> 0.065m) to glide smoothly
+        const follow = slipDist < 0.065 ? 0.16 : 0.72;
+        lock.x += (ankleTarget.x - lock.x) * follow;
+        lock.z += (ankleTarget.z - lock.z) * follow;
+        ankleTarget.x = lock.x;
+        ankleTarget.z = lock.z;
+      }
+    } else {
+      lock.locked = false;
+    }
+
+    const ik = solveTwoBoneLegIK(hipWorld, ankleTarget, REST_THIGH_LEN, REST_SHIN_LEN, kneePole);
+    aimLimbBone(thighBone, REST_BASIS[`thigh${sideTag}`], hipWorld, ik.kneePos, kneePole);
+    aimLimbBone(shinBone, REST_BASIS[`shin${sideTag}`], ik.kneePos, ik.anklePos, kneePole);
+
+    let footPitch = 0;
     if (footBone) {
       const footDir = pts[fIdx].clone().sub(pts[aIdx]);
       if (footDir.lengthSq() > 1e-5) {
         footDir.normalize();
+        if (isGrounded) {
+          footDir.y = clamp(footDir.y, -0.32, 0.35);
+          footDir.normalize();
+        }
+        footPitch = Math.asin(clamp(footDir.y, -0.9, 0.9));
         const fSide = new THREE.Vector3().crossVectors(UP, footDir);
         if (fSide.lengthSq() < 1e-5) fSide.copy(pelvisRight);
         else fSide.normalize();
@@ -671,8 +747,11 @@ function updateGlbSkeleton(rig, extracted, frame, opts) {
         setBoneWorldQuaternion(footBone, tmpQuatB.setFromRotationMatrix(tmpMatA));
       }
     }
-    void thighVec;
-    void shinVec;
+    if (toeBone) {
+      // Metatarsal counter-flexion keeps the ball of the foot planted flat during heel raises & Mettu
+      const toeFlex = isGrounded ? clamp(footPitch * 0.72, -0.52, 0.52) : clamp(footPitch * 0.25, -0.35, 0.35);
+      toeBone.rotation.set(toeFlex, 0, 0);
+    }
   }
 
   // 6. Ground lowest foot cleanly onto stage floor + jumpY so dancer never floats or sinks
@@ -837,6 +916,8 @@ async function loadHumanGlb() {
           pm.clearcoat = 0.92;
           pm.clearcoatRoughness = 0.06;
         }
+        obj.castShadow = !isAlphaCard;
+        obj.receiveShadow = !isAlphaCard;
         obj.material = pm;
       }
     }
@@ -856,6 +937,8 @@ async function load(options) {
   renderer.outputColorSpace = THREE.SRGBColorSpace;
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
   renderer.toneMappingExposure = 1.10;
+  renderer.shadowMap.enabled = true;
+  renderer.shadowMap.type = THREE.PCFSoftShadowMap;
   mount.appendChild(renderer.domElement);
 
   scene = new THREE.Scene();
@@ -869,6 +952,15 @@ async function load(options) {
   scene.add(new THREE.HemisphereLight(0xfff2e0, 0x381718, 1.70));
   const key = new THREE.DirectionalLight(0xffe6ca, 2.20);
   key.position.set(1.3, 2.3, 3.0);
+  key.castShadow = true;
+  key.shadow.mapSize.set(1024, 1024);
+  key.shadow.camera.near = 0.5;
+  key.shadow.camera.far = 8.0;
+  key.shadow.camera.left = -1.35;
+  key.shadow.camera.right = 1.35;
+  key.shadow.camera.top = 1.95;
+  key.shadow.camera.bottom = -0.35;
+  key.shadow.bias = -0.0006;
   scene.add(key);
   const beautyFill = new THREE.DirectionalLight(0xffe8d6, 1.40);
   beautyFill.position.set(0.0, 1.48, 2.5);
@@ -943,6 +1035,8 @@ function dispose() {
   stampPulseL = 0;
   stampPulseR = 0;
   lastFrameTime = 0;
+  footLock.L.locked = false;
+  footLock.R.locked = false;
   if (mount) {
     mount.classList.remove('is-active');
     mount.innerHTML = '';
@@ -966,5 +1060,6 @@ window.NrityaDancer3D = {
   snapshot,
   setVisible,
   dispose,
+  getCanvas: () => (renderer ? renderer.domElement : null),
   get ready() { return ready; },
 };
