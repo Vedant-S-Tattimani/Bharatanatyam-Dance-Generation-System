@@ -37,6 +37,7 @@ from app.audio.analyzer import analyze_audio
 from app.catalogue.builder import build_catalogue, load_catalogue
 from app.motion.mudra import MudraClassifier, annotation_summary, load_annotations
 from app.motion.preview import render_choreography_video
+from app.motion.refiner import MotionRefiner
 from app.motion.transition_prior import TransitionPrior
 from app.planner.choreographer import plan_choreography
 
@@ -84,6 +85,10 @@ def create_app(
         root / "models" / "transition_prior.json",
         root / "data" / "catalogue" / "transition_features.json",
     )
+    motion_refiner = MotionRefiner(
+        root / "models" / "motion_refiner.pt",
+        root / "models" / "motion_refiner.json",
+    )
 
     def _model_info() -> dict[str, Any]:
         return {
@@ -93,6 +98,11 @@ def create_app(
             "metadata": classifier.metadata or None,
             "annotations": annotation_summary(root, mudra_annotation_path),
             "transition_prior": transition_prior.status(),
+            "motion_refiner": {
+                "available": motion_refiner.available,
+                "version": motion_refiner.version if motion_refiner.available else None,
+                "metrics": motion_refiner.metrics if motion_refiner.available else None,
+            },
         }
 
     def _reference_info() -> dict[str, Any]:
@@ -263,6 +273,7 @@ def create_app(
                 seed=seed,
                 mudra_annotations=mudra_annotations or None,
                 transition_prior=transition_prior if transition_prior.available else None,
+                motion_refiner=motion_refiner if motion_refiner.available else None,
             )
         finally:
             tmp_media.unlink(missing_ok=True)
@@ -291,6 +302,7 @@ def create_app(
             "transition_metrics": result["transition_metrics"],
             "mudra_planning": result["mudra_planning"],
             "transition_planning": result["transition_planning"],
+            "motion_refinement": result.get("motion_refinement"),
             "timeline_events": result["timeline_events"],
             "frames": result["frames"],
         }

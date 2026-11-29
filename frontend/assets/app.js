@@ -619,6 +619,9 @@
         face_expr: Array.isArray(f0.face_expr) && Array.isArray(f1.face_expr) && f0.face_expr.length === f1.face_expr.length
           ? f0.face_expr.map((v, k) => Number(v) + (Number(f1.face_expr[k]) - Number(v)) * alpha)
           : (alpha < 0.5 ? (f0.face_expr || null) : (f1.face_expr || null)),
+        face_arkit: Array.isArray(f0.face_arkit) && Array.isArray(f1.face_arkit) && f0.face_arkit.length === f1.face_arkit.length
+          ? f0.face_arkit.map((v, k) => Number(v) + (Number(f1.face_arkit[k]) - Number(v)) * alpha)
+          : (alpha < 0.5 ? (f0.face_arkit || null) : (f1.face_arkit || null)),
       },
       waiting: false,
       idle: false,

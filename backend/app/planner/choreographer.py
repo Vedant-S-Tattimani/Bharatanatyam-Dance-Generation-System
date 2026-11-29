@@ -393,6 +393,12 @@ def _sample_unit_at_times(
         else:
             fe_out = unit_frames[i0 if alpha < 0.5 else i1].get("face_expr")
 
+        fa0, fa1 = unit_frames[i0].get("face_arkit"), unit_frames[i1].get("face_arkit")
+        if fa0 is not None and fa1 is not None:
+            fa_out = np.round((1.0 - alpha) * np.asarray(fa0, dtype=float) + alpha * np.asarray(fa1, dtype=float), 3).tolist()
+        else:
+            fa_out = unit_frames[i0 if alpha < 0.5 else i1].get("face_arkit")
+
         sampled.append({
             "t": round(float(out_t), 4),
             "pose_world": np.round(pose, 4).tolist(),
@@ -403,6 +409,7 @@ def _sample_unit_at_times(
             "left_hand_rel": lh_out,
             "right_hand_rel": rh_out,
             "face_expr": fe_out,
+            "face_arkit": fa_out,
         })
     return sampled
 
@@ -455,7 +462,7 @@ def _blend_boundary_symmetric(
         frames[idx]["travel_x"] = round((1.0 - ease) * float(frames[idx]["travel_x"]) + ease * tx_mid, 4)
 
     # Symmetric hand & face expression crossfade ONLY over detected pairs (never invent missing signals!)
-    for key in ("left_hand_rel", "right_hand_rel", "face_expr"):
+    for key in ("left_hand_rel", "right_hand_rel", "face_expr", "face_arkit"):
         hp0 = f_prev.get(key)
         hn0 = f_next.get(key)
         if hp0 is None or hn0 is None:
@@ -613,6 +620,7 @@ def plan_choreography(
     mudra_weight: float = 0.35,
     transition_prior: Any | None = None,
     transition_weight: float = 0.35,
+    motion_refiner: Any | None = None,
 ) -> dict[str, Any]:
     """
     Generate a constant-FPS, beat-synchronized choreography timeline for an analyzed song.
@@ -738,6 +746,24 @@ def plan_choreography(
     for b_idx in boundary_indices:
         _blend_boundary_symmetric(all_frames, b_idx, half_win=half_win)
 
+    # Apply learned conditional PyTorch temporal motion refinement when available
+    refinement_info: dict[str, Any] = {"applied": False, "model": None, "refined_frames": 0}
+    if motion_refiner is not None and getattr(motion_refiner, "available", False) and all_frames:
+        ec = audio_analysis.get("energy_curve")
+        intensity = (audio_analysis.get("affect") or {}).get("intensity_score")
+        n_bt = len(eval_beat_times)
+        bt_energies = [
+            float(_normalized_target_energy(ec, float(k) / max(1, n_bt - 1), intensity) or 0.55)
+            for k in range(n_bt)
+        ] if ec and n_bt >= 2 else None
+        refinement_info = motion_refiner.refine_sequence(
+            frames=all_frames,
+            boundary_indices=boundary_indices,
+            beat_times_s=eval_beat_times,
+            song_bpm=song_bpm,
+            beat_energies=bt_energies,
+        )
+
     for f_i, fr in enumerate(all_frames):
         fr["f"] = f_i
 
@@ -801,6 +827,7 @@ def plan_choreography(
             "basis": "trained-recorded-join-prior" if transition_enabled else "disabled",
             "scope": "bounded join ordering from recorded motion; not expert choreography",
         },
+        "motion_refinement": refinement_info,
         "timeline_events": timeline_events,
         "frames": all_frames,
     }

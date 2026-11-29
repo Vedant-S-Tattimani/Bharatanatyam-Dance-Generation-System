@@ -6,6 +6,8 @@ models/mudra_landmark_classifier.joblib
 models/mudra_landmark_classifier.json
 models/transition_prior.joblib
 models/transition_prior.json
+models/motion_refiner.pt
+models/motion_refiner.json
 output/
 previews/
 *.mp4

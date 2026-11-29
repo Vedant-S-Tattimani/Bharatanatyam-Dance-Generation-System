@@ -50,6 +50,22 @@ DEFAULT_HAND_MODEL = Path(__file__).resolve().parents[3] / "data" / "models" / "
 DEFAULT_FACE_MODEL = Path(__file__).resolve().parents[3] / "data" / "models" / "mediapipe" / "face_landmarker.task"
 
 FACE_LANDMARK_HEAD_INDICES = (0, 2, 5, 7, 8)
+ARKIT_BLENDSHAPE_NAMES: tuple[str, ...] = (
+    "browDownLeft", "browDownRight", "browInnerUp", "browOuterUpLeft", "browOuterUpRight",
+    "cheekPuff", "cheekSquintLeft", "cheekSquintRight",
+    "eyeBlinkLeft", "eyeBlinkRight", "eyeLookDownLeft", "eyeLookDownRight",
+    "eyeLookInLeft", "eyeLookInRight", "eyeLookOutLeft", "eyeLookOutRight",
+    "eyeLookUpLeft", "eyeLookUpRight", "eyeSquintLeft", "eyeSquintRight",
+    "eyeWideLeft", "eyeWideRight",
+    "jawForward", "jawLeft", "jawOpen", "jawRight",
+    "mouthClose", "mouthDimpleLeft", "mouthDimpleRight", "mouthFrownLeft", "mouthFrownRight",
+    "mouthFunnel", "mouthLeft", "mouthLowerDownLeft", "mouthLowerDownRight",
+    "mouthPressLeft", "mouthPressRight", "mouthPucker", "mouthRight",
+    "mouthRollLower", "mouthRollUpper", "mouthShrugLower", "mouthShrugUpper",
+    "mouthSmileLeft", "mouthSmileRight", "mouthStretchLeft", "mouthStretchRight",
+    "mouthUpperUpLeft", "mouthUpperUpRight",
+    "noseSneerLeft", "noseSneerRight", "tongueOut",
+)
 
 
 def max_gap_frames_for_fps(fps: float, max_gap_ms: float = MAX_INTERP_GAP_MS) -> int:
@@ -460,6 +476,7 @@ def extract_clip_motion(
     raw_left_hands: list[np.ndarray | None] = []
     raw_right_hands: list[np.ndarray | None] = []
     raw_faces: list[np.ndarray | None] = []
+    raw_faces_arkit: list[np.ndarray | None] = []
     swap_rejections = {"left": 0, "right": 0}
     overlapping_wrist_frames = 0
     torso_px_samples: list[float] = []
@@ -554,6 +571,7 @@ def extract_clip_motion(
                 raw_right_hands.append(rh_out)
 
                 face_out = None
+                arkit_out = None
                 if face_lm is not None:
                     vis_pts = [img_arr[j, :2] for j in FACE_LANDMARK_HEAD_INDICES if img_arr[j, 3] >= 0.35]
                     if vis_pts:
@@ -577,7 +595,9 @@ def extract_clip_motion(
                                 gaze_x = float(np.clip(0.5 * ((bs.get("eyeLookOutLeft", 0.0) + bs.get("eyeLookInRight", 0.0)) - (bs.get("eyeLookOutRight", 0.0) + bs.get("eyeLookInLeft", 0.0))) * 1.1, -1.0, 1.0))
                                 gaze_y = float(np.clip(0.5 * ((bs.get("eyeLookUpLeft", 0.0) + bs.get("eyeLookUpRight", 0.0)) - (bs.get("eyeLookDownLeft", 0.0) + bs.get("eyeLookDownRight", 0.0))) * 1.1, -1.0, 1.0))
                                 face_out = np.array([smile, brow_raise, brow_focus, blink, mouth_open, gaze_x, gaze_y], dtype=float)
+                                arkit_out = np.array([float(np.clip(bs.get(name, 0.0), 0.0, 1.0)) for name in ARKIT_BLENDSHAPE_NAMES], dtype=float)
                 raw_faces.append(face_out)
+                raw_faces_arkit.append(arkit_out)
             else:
                 raw_img_lms.append(None)
                 raw_world_lms.append(None)
@@ -585,6 +605,7 @@ def extract_clip_motion(
                 raw_left_hands.append(None)
                 raw_right_hands.append(None)
                 raw_faces.append(None)
+                raw_faces_arkit.append(None)
 
             frame_idx += 1
 
@@ -673,12 +694,16 @@ def extract_clip_motion(
     rh_smooth_img = smooth_contiguous_runs(rh_seq, rh_mask, window=smooth_win, polyorder=2)
 
     face_seq = np.full((n_frames, 7), np.nan, dtype=float)
+    face_arkit_seq = np.full((n_frames, len(ARKIT_BLENDSHAPE_NAMES)), np.nan, dtype=float)
     face_mask = np.zeros(n_frames, dtype=bool)
     for i in range(n_frames):
         if raw_faces[i] is not None:
             face_seq[i] = raw_faces[i]
             face_mask[i] = True
+        if raw_faces_arkit[i] is not None:
+            face_arkit_seq[i] = raw_faces_arkit[i]
     face_smooth = smooth_contiguous_runs(face_seq, face_mask, window=smooth_win, polyorder=2)
+    face_arkit_smooth = smooth_contiguous_runs(face_arkit_seq, face_mask, window=smooth_win, polyorder=2)
 
     # Wrist-relative normalized 3D hand coords (in hand-palm scale or torso units)
     lh_rel = np.full_like(lh_smooth_img, np.nan)
@@ -757,6 +782,7 @@ def extract_clip_motion(
             "left_hand_rel": np.round(lh_rel[i], 4).tolist() if lh_mask[i] else None,
             "right_hand_rel": np.round(rh_rel[i], 4).tolist() if rh_mask[i] else None,
             "face_expr": np.round(face_smooth[i], 4).tolist() if face_mask[i] else None,
+            "face_arkit": np.round(np.clip(face_arkit_smooth[i], 0.0, 1.0), 3).tolist() if face_mask[i] else None,
         })
 
     return {

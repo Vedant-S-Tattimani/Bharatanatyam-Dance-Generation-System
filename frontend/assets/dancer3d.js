@@ -41,6 +41,24 @@ const FINGER_CHAINS = [
   ['pinky', [17, 18, 19, 20]],
 ];
 
+const ARKIT_52_NAMES = [
+  'browDownLeft', 'browDownRight', 'browInnerUp', 'browOuterUpLeft', 'browOuterUpRight',
+  'cheekPuff', 'cheekSquintLeft', 'cheekSquintRight',
+  'eyeBlinkLeft', 'eyeBlinkRight', 'eyeLookDownLeft', 'eyeLookDownRight',
+  'eyeLookInLeft', 'eyeLookInRight', 'eyeLookOutLeft', 'eyeLookOutRight',
+  'eyeLookUpLeft', 'eyeLookUpRight', 'eyeSquintLeft', 'eyeSquintRight',
+  'eyeWideLeft', 'eyeWideRight',
+  'jawForward', 'jawLeft', 'jawOpen', 'jawRight',
+  'mouthClose', 'mouthDimpleLeft', 'mouthDimpleRight', 'mouthFrownLeft', 'mouthFrownRight',
+  'mouthFunnel', 'mouthLeft', 'mouthLowerDownLeft', 'mouthLowerDownRight',
+  'mouthPressLeft', 'mouthPressRight', 'mouthPucker', 'mouthRight',
+  'mouthRollLower', 'mouthRollUpper', 'mouthShrugLower', 'mouthShrugUpper',
+  'mouthSmileLeft', 'mouthSmileRight', 'mouthStretchLeft', 'mouthStretchRight',
+  'mouthUpperUpLeft', 'mouthUpperUpRight',
+  'noseSneerLeft', 'noseSneerRight', 'tongueOut',
+];
+const ARKIT_INDEX = Object.fromEntries(ARKIT_52_NAMES.map((n, i) => [n, i]));
+
 let renderer = null;
 let scene = null;
 let camera = null;
@@ -52,13 +70,25 @@ let ready = false;
 let smoothedPoints = null;
 let smoothedTravelX = 0;
 let smoothedJumpY = 0;
+let prevTravelX = 0;
+let prevJumpY = 0;
 let smoothedGazeX = 0;
 let smoothedGazeY = 0;
 let smoothedSmile = 0.25;
 let smoothedBrowRaise = 0.1;
 let smoothedBrowFocus = 0.0;
-let smoothedBraidX = 0;
-let smoothedBraidZ = 0;
+const smoothedArkit = new Float32Array(ARKIT_52_NAMES.length);
+const springStates = {
+  visiri_L: { rx: 0, rz: 0, vx: 0, vz: 0 },
+  visiri_C: { rx: 0, rz: 0, vx: 0, vz: 0 },
+  visiri_R: { rx: 0, rz: 0, vx: 0, vz: 0 },
+  jhumka_L: { rx: 0, rz: 0, vx: 0, vz: 0 },
+  jhumka_R: { rx: 0, rz: 0, vx: 0, vz: 0 },
+  braid: { rx: 0, rz: 0, vx: 0, vz: 0 },
+  braid_1: { rx: 0, rz: 0, vx: 0, vz: 0 },
+  braid_2: { rx: 0, rz: 0, vx: 0, vz: 0 },
+  braid_3: { rx: 0, rz: 0, vx: 0, vz: 0 },
+};
 let prevFootLY = 0;
 let prevFootRY = 0;
 let stampPulseL = 0;
@@ -358,7 +388,18 @@ function updateHandRigBones(bones, sideTag, wristPos, indexPos, pinkyPos, relLan
   }
 }
 
-function updateFaceAndDrishti(rig, pts, headRight, headUp, headFwd, opts, faceExpr) {
+function stepSpring2D(state, targetX, targetZ, stiff, damp, dt, maxRad) {
+  const stepDt = clamp(dt, 0.002, 0.04);
+  const ax = stiff * (targetX - state.rx) - damp * state.vx;
+  const az = stiff * (targetZ - state.rz) - damp * state.vz;
+  state.vx += ax * stepDt;
+  state.vz += az * stepDt;
+  state.rx = clamp(state.rx + state.vx * stepDt, -maxRad, maxRad);
+  state.rz = clamp(state.rz + state.vz * stepDt, -maxRad, maxRad);
+  return state;
+}
+
+function updateFaceAndDrishti(rig, pts, headRight, headUp, headFwd, opts, faceExpr, faceArkit) {
   const clockS = Number(opts.clockS) || Number(opts.idlePhase) || 0;
   const beatPulse = clamp(Number(opts.beatPulse) || 0, 0, 1);
   const onsetPulse = clamp(Number(opts.onsetPulse) || 0, 0, 1);
@@ -366,6 +407,7 @@ function updateFaceAndDrishti(rig, pts, headRight, headUp, headFwd, opts, faceEx
   const affectLabel = String(opts.affectLabel || 'flowing').toLowerCase();
   const isSam = Boolean(opts.isSam);
   const hasFace = Array.isArray(faceExpr) && faceExpr.length >= 7;
+  const hasArkit = Array.isArray(faceArkit) && faceArkit.length === ARKIT_52_NAMES.length;
 
   // Drishti: subtle poised eyeball tracking (keeps dark irises warmly centered in eyelids)
   const handFocus = pts[15].y >= pts[16].y ? pts[15] : pts[16];
@@ -377,27 +419,23 @@ function updateFaceAndDrishti(rig, pts, headRight, headUp, headFwd, opts, faceEx
   smoothedGazeX += (targetGazeX - smoothedGazeX) * 0.22;
   smoothedGazeY += (targetGazeY - smoothedGazeY) * 0.22;
 
-  // Counter-pitch eyes gently so irises stay framed cleanly inside eyelids when head tilts back
-  const eyePitchOffset = Math.max(0, headFwd.y) * 0.72;
+  const eyePitchOffset = 0.03 + Math.max(0, headFwd.y) * 0.72;
   for (const side of ['L', 'R']) {
     const eb = rig.bones[`eye_${side}`];
     if (eb) {
-      // Positive X pitch tilts +Z pupil downward toward camera; positive Y yaw looks left (+X)
       eb.rotation.set(-smoothedGazeY + eyePitchOffset, smoothedGazeX, 0);
     }
   }
 
-  // Natural blink driven by extracted face data when blinking, else gentle periodic 3.6s cadence
   const blinkCycle = (clockS * 0.28) % 1;
   const synthBlink = blinkCycle > 0.95 ? Math.sin(((blinkCycle - 0.95) / 0.05) * Math.PI) : 0;
   const blink = hasFace ? Math.max(clamp(Number(faceExpr[3]) || 0, 0, 1), synthBlink * 0.85) : synthBlink;
 
-  // Abhinaya blendshapes: blend recorded human FaceLandmarker expression with music Rasa cues
-  let musicSmile = 0.42;
+  let musicSmile = 0.44;
   let musicRaise = 0.16;
   let musicFocus = 0.0;
   if (affectLabel === 'calm') {
-    musicSmile = 0.34;
+    musicSmile = 0.36;
     musicRaise = 0.10;
   } else if (affectLabel === 'flowing') {
     musicSmile = 0.56 + beatEnergy * 0.20;
@@ -406,7 +444,7 @@ function updateFaceAndDrishti(rig, pts, headRight, headUp, headFwd, opts, faceEx
     musicSmile = 0.78 + Math.max(beatPulse, onsetPulse) * 0.20;
     musicRaise = 0.44 + beatPulse * 0.34;
   } else if (affectLabel === 'driving') {
-    musicSmile = 0.28 + (isSam ? 0.16 : 0);
+    musicSmile = 0.30 + (isSam ? 0.16 : 0);
     musicRaise = beatPulse * 0.20;
     musicFocus = 0.48 + onsetPulse * 0.32;
   }
@@ -416,19 +454,75 @@ function updateFaceAndDrishti(rig, pts, headRight, headUp, headFwd, opts, faceEx
   const targetFocus = hasFace ? clamp(Number(faceExpr[2]) * 0.60 + musicFocus * 0.40, 0, 1) : musicFocus;
   const targetMouth = hasFace
     ? clamp(Number(faceExpr[4]) * 0.75 + (isSam && beatPulse > 0.72 ? 0.18 : 0.02), 0, 0.75)
-    : clamp((isSam && beatPulse > 0.70 ? 0.28 : 0.04) + onsetPulse * 0.10, 0, 0.60);
+    : clamp((isSam && beatPulse > 0.70 ? 0.26 : 0.04) + onsetPulse * 0.08, 0, 0.55);
 
   smoothedSmile += (targetSmile - smoothedSmile) * 0.20;
   smoothedBrowRaise += (targetRaise - smoothedBrowRaise) * 0.22;
   smoothedBrowFocus += (targetFocus - smoothedBrowFocus) * 0.20;
 
-  if (rig.faceMesh && rig.faceMesh.morphTargetInfluences) {
-    const inf = rig.faceMesh.morphTargetInfluences;
-    inf[0] = clamp(smoothedSmile, 0, 1);
-    inf[1] = clamp(smoothedBrowRaise, 0, 1);
-    inf[2] = clamp(smoothedBrowFocus, 0, 1);
-    inf[3] = clamp(blink, 0, 1);
-    inf[4] = targetMouth;
+  // Populate 52-channel ARKit target vector cleanly (1:1 FaceLandmarker when available, else synthesized Abhinaya)
+  const target52 = new Float32Array(ARKIT_52_NAMES.length);
+  if (hasArkit) {
+    for (let i = 0; i < ARKIT_52_NAMES.length; i++) {
+      target52[i] = clamp(Number(faceArkit[i]) || 0, 0, 1);
+    }
+    target52[ARKIT_INDEX.mouthSmileLeft] = clamp(target52[ARKIT_INDEX.mouthSmileLeft] * 0.70 + musicSmile * 0.30, 0, 1);
+    target52[ARKIT_INDEX.mouthSmileRight] = clamp(target52[ARKIT_INDEX.mouthSmileRight] * 0.70 + musicSmile * 0.30, 0, 1);
+    target52[ARKIT_INDEX.eyeBlinkLeft] = Math.max(target52[ARKIT_INDEX.eyeBlinkLeft], synthBlink * 0.80);
+    target52[ARKIT_INDEX.eyeBlinkRight] = Math.max(target52[ARKIT_INDEX.eyeBlinkRight], synthBlink * 0.80);
+    target52[ARKIT_INDEX.jawOpen] *= 0.35;
+    target52[ARKIT_INDEX.mouthUpperUpLeft] *= 0.40;
+    target52[ARKIT_INDEX.mouthUpperUpRight] *= 0.40;
+    target52[ARKIT_INDEX.mouthLowerDownLeft] *= 0.40;
+    target52[ARKIT_INDEX.mouthLowerDownRight] *= 0.40;
+    target52[ARKIT_INDEX.eyeWideLeft] *= 0.45;
+    target52[ARKIT_INDEX.eyeWideRight] *= 0.45;
+  } else {
+    target52[ARKIT_INDEX.mouthSmileLeft] = smoothedSmile;
+    target52[ARKIT_INDEX.mouthSmileRight] = smoothedSmile;
+    target52[ARKIT_INDEX.cheekSquintLeft] = smoothedSmile * 0.45;
+    target52[ARKIT_INDEX.cheekSquintRight] = smoothedSmile * 0.45;
+    target52[ARKIT_INDEX.mouthDimpleLeft] = smoothedSmile * 0.28;
+    target52[ARKIT_INDEX.mouthDimpleRight] = smoothedSmile * 0.28;
+    target52[ARKIT_INDEX.browInnerUp] = smoothedBrowRaise;
+    target52[ARKIT_INDEX.browOuterUpLeft] = smoothedBrowRaise * 0.82;
+    target52[ARKIT_INDEX.browOuterUpRight] = smoothedBrowRaise * 0.82;
+    target52[ARKIT_INDEX.browDownLeft] = smoothedBrowFocus;
+    target52[ARKIT_INDEX.browDownRight] = smoothedBrowFocus;
+    target52[ARKIT_INDEX.noseSneerLeft] = smoothedBrowFocus * 0.28;
+    target52[ARKIT_INDEX.noseSneerRight] = smoothedBrowFocus * 0.28;
+    target52[ARKIT_INDEX.eyeBlinkLeft] = blink;
+    target52[ARKIT_INDEX.eyeBlinkRight] = blink;
+    target52[ARKIT_INDEX.eyeWideLeft] = clamp(smoothedBrowRaise * 0.16 - blink * 0.6, 0, 1);
+    target52[ARKIT_INDEX.eyeWideRight] = clamp(smoothedBrowRaise * 0.16 - blink * 0.6, 0, 1);
+    target52[ARKIT_INDEX.eyeSquintLeft] = clamp(smoothedSmile * 0.35 + smoothedBrowFocus * 0.25, 0, 1);
+    target52[ARKIT_INDEX.eyeSquintRight] = clamp(smoothedSmile * 0.35 + smoothedBrowFocus * 0.25, 0, 1);
+    target52[ARKIT_INDEX.jawOpen] = targetMouth * 0.28;
+    target52[ARKIT_INDEX.mouthUpperUpLeft] = clamp(smoothedSmile * 0.16 + targetMouth * 0.10, 0, 1);
+    target52[ARKIT_INDEX.mouthUpperUpRight] = clamp(smoothedSmile * 0.16 + targetMouth * 0.10, 0, 1);
+  }
+
+  for (let i = 0; i < ARKIT_52_NAMES.length; i++) {
+    smoothedArkit[i] += (target52[i] - smoothedArkit[i]) * 0.28;
+  }
+
+  if (Array.isArray(rig.faceMeshes)) {
+    for (const fm of rig.faceMeshes) {
+      if (!fm.morphTargetInfluences) continue;
+      const dict = fm.morphTargetDictionary;
+      if (dict) {
+        for (let i = 0; i < ARKIT_52_NAMES.length; i++) {
+          const mIdx = dict[ARKIT_52_NAMES[i]];
+          if (mIdx !== undefined && mIdx < fm.morphTargetInfluences.length) {
+            fm.morphTargetInfluences[mIdx] = clamp(smoothedArkit[i], 0, 1);
+          }
+        }
+      } else {
+        for (let i = 0; i < Math.min(fm.morphTargetInfluences.length, smoothedArkit.length); i++) {
+          fm.morphTargetInfluences[i] = clamp(smoothedArkit[i], 0, 1);
+        }
+      }
+    }
   }
 }
 
@@ -497,16 +591,40 @@ function updateGlbSkeleton(rig, extracted, frame, opts) {
     setBoneWorldQuaternion(bones.head, tmpQuatB);
   }
 
-  // 3. Facial expressions + Drishti eye tracking + Jadai braid follow
-  updateFaceAndDrishti(rig, pts, headRightOrtho, headUp, headFwd, opts, frame.face_expr);
+  // 3. Facial expressions (52 ARKit) + Drishti eye tracking + Spring Physics (Jadai braid, Jhumkas, Visiri pleats)
+  updateFaceAndDrishti(rig, pts, headRightOrtho, headUp, headFwd, opts, frame.face_expr, frame.face_arkit);
 
-  if (bones.braid) {
-    const targetBraidX = clamp(smoothedTravelX * 0.40, -0.22, 0.22);
-    const targetBraidZ = clamp(0.10 + beatPulse * 0.08, 0.04, 0.26);
-    smoothedBraidX += (targetBraidX - smoothedBraidX) * 0.16;
-    smoothedBraidZ += (targetBraidZ - smoothedBraidZ) * 0.16;
-    bones.braid.rotation.set(smoothedBraidZ, 0, smoothedBraidX);
-  }
+  const frameDt = clamp(Math.abs((Number(frame.t) || 0) - lastFrameTime) || 0.033, 0.008, 0.04);
+  const velX = (smoothedTravelX - prevTravelX) / frameDt;
+  const velJump = (smoothedJumpY - prevJumpY) / frameDt;
+  prevTravelX = smoothedTravelX;
+  prevJumpY = smoothedJumpY;
+  const stampBurst = Math.max(stampPulseL, stampPulseR);
+
+  // Whip-chain spring simulation for Jadai braid segments
+  const b0 = stepSpring2D(springStates.braid, 0.08 + beatPulse * 0.06 - velJump * 0.08, -velX * 0.18 + smoothedTravelX * 0.24, 92, 9.5, frameDt, 0.28);
+  const b1 = stepSpring2D(springStates.braid_1, b0.rx * 0.85, b0.rz * 1.15 - velX * 0.12, 76, 8.2, frameDt, 0.30);
+  const b2 = stepSpring2D(springStates.braid_2, b1.rx * 0.90, b1.rz * 1.25 - velX * 0.14, 64, 7.2, frameDt, 0.34);
+  const b3 = stepSpring2D(springStates.braid_3, b2.rx * 0.95 + stampBurst * 0.08, b2.rz * 1.30, 56, 6.6, frameDt, 0.38);
+  if (bones.braid) bones.braid.rotation.set(b0.rx, 0, b0.rz);
+  if (bones.braid_1) bones.braid_1.rotation.set(b1.rx, 0, b1.rz);
+  if (bones.braid_2) bones.braid_2.rotation.set(b2.rx, 0, b2.rz);
+  if (bones.braid_3) bones.braid_3.rotation.set(b3.rx, 0, b3.rz);
+
+  // Earring Jhumka pendulum springs driven by head motion & foot stamps
+  const jhL = stepSpring2D(springStates.jhumka_L, stampBurst * 0.12 - velJump * 0.06, -velX * 0.20 + Math.sin((opts.clockS || 0) * 3.1) * beatPulse * 0.08, 138, 8.2, frameDt, 0.34);
+  const jhR = stepSpring2D(springStates.jhumka_R, stampBurst * 0.12 - velJump * 0.06, -velX * 0.20 + Math.sin((opts.clockS || 0) * 3.1) * beatPulse * 0.08, 138, 8.2, frameDt, 0.34);
+  if (bones.jhumka_L) bones.jhumka_L.rotation.set(jhL.rx, 0, jhL.rz);
+  if (bones.jhumka_R) bones.jhumka_R.rotation.set(jhR.rx, 0, jhR.rz);
+
+  // Lower Visiri silk pleats snap outward & ripple on foot stamps and hip swings
+  const silkFlare = -(stampBurst * 0.22 + beatPulse * 0.08 + Math.max(0, -velJump) * 0.10);
+  const vC = stepSpring2D(springStates.visiri_C, silkFlare, -velX * 0.24, 96, 10.5, frameDt, 0.36);
+  const vL = stepSpring2D(springStates.visiri_L, silkFlare * 0.90 - stampPulseL * 0.12, -velX * 0.26 - stampPulseL * 0.10, 92, 10.0, frameDt, 0.36);
+  const vR = stepSpring2D(springStates.visiri_R, silkFlare * 0.90 - stampPulseR * 0.12, -velX * 0.26 + stampPulseR * 0.10, 92, 10.0, frameDt, 0.36);
+  if (bones.visiri_C) bones.visiri_C.rotation.set(vC.rx, 0, vC.rz);
+  if (bones.visiri_L) bones.visiri_L.rotation.set(vL.rx, 0, vL.rz);
+  if (bones.visiri_R) bones.visiri_R.rotation.set(vR.rx, 0, vR.rz);
 
   // 4. Arms (with elbow-plane pole-vector twist stabilization!)
   for (const [sideTag, sIdx, eIdx, wIdx, idxPt, pkPt, relKey] of [
@@ -680,16 +798,17 @@ async function loadHumanGlb() {
   const gltf = await loader.loadAsync(HUMAN_GLB_URL);
   const root = gltf.scene;
   const bones = {};
-  let faceMesh = null;
+  const faceMeshes = [];
   root.traverse((obj) => {
     if (obj.isBone) bones[obj.name] = obj;
     if (obj.isMesh) {
       obj.frustumCulled = false;
       if (obj.morphTargetInfluences && obj.morphTargetInfluences.length > 0) {
-        faceMesh = obj;
+        faceMeshes.push(obj);
       }
       const m = obj.material;
       if (m && m.isMeshStandardMaterial) {
+        const isAlphaCard = m.name === 'HairCards' || m.name === 'EyelashCards';
         const pm = new THREE.MeshPhysicalMaterial({
           name: m.name,
           color: m.color ? m.color.clone() : new THREE.Color(0xffffff),
@@ -700,6 +819,9 @@ async function loadHumanGlb() {
           roughness: m.roughness,
           metalness: m.metalness,
           side: m.side,
+          transparent: isAlphaCard ? true : Boolean(m.transparent),
+          depthWrite: isAlphaCard ? false : Boolean(m.depthWrite !== false),
+          alphaTest: isAlphaCard ? 0.02 : m.alphaTest,
         });
         if (m.name === 'CrimsonSilk') {
           pm.sheen = 0.78;
@@ -709,7 +831,7 @@ async function loadHumanGlb() {
           pm.sheen = 0.24;
           pm.sheenRoughness = 0.68;
           pm.sheenColor = new THREE.Color(0xffcfb4);
-          pm.clearcoat = 0.05;
+          pm.clearcoat = 0.04;
           pm.clearcoatRoughness = 0.65;
         } else if (m.name === 'Eye') {
           pm.clearcoat = 0.92;
@@ -719,7 +841,7 @@ async function loadHumanGlb() {
       }
     }
   });
-  return { root, bones, faceMesh };
+  return { root, bones, faceMeshes };
 }
 
 async function load(options) {
@@ -805,13 +927,17 @@ function dispose() {
   smoothedPoints = null;
   smoothedTravelX = 0;
   smoothedJumpY = 0;
+  prevTravelX = 0;
+  prevJumpY = 0;
   smoothedGazeX = 0;
   smoothedGazeY = 0;
   smoothedSmile = 0.25;
   smoothedBrowRaise = 0.1;
   smoothedBrowFocus = 0.0;
-  smoothedBraidX = 0;
-  smoothedBraidZ = 0;
+  smoothedArkit.fill(0);
+  for (const s of Object.values(springStates)) {
+    s.rx = 0; s.rz = 0; s.vx = 0; s.vz = 0;
+  }
   prevFootLY = 0;
   prevFootRY = 0;
   stampPulseL = 0;
