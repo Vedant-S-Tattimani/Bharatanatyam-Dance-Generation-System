@@ -1,6 +1,6 @@
 # Backend API Field & Contract Changes (for `frontend/`)
 
-Last updated: Phase 4 opt-in auto-rigged FBX/WebGL revision (`backend/app/main.py`, `backend/tests/test_catalogue_planner_api.py`, `frontend/index.html`, `frontend/assets/app.js`, `frontend/assets/dancer3d.js`, `frontend/assets/portfolio.css`)
+Last updated: Phase 4 default auto-rigged FBX/WebGL stage (`backend/app/main.py`, `backend/tests/test_catalogue_planner_api.py`, `frontend/index.html`, `frontend/assets/app.js`, `frontend/assets/dancer3d.js`, `frontend/assets/portfolio.css`)
 
 ---
 
@@ -273,13 +273,13 @@ Returns metadata for the optional sculpt atlas and auto-rigged GLB derived from 
 }
 ```
 
-When artifacts are absent, `available` / `rigged` are `false`, URL/file/count fields are `null`, and the renderer falls back to the procedural mannequin. When artifacts are present, the procedural mannequin is still the default stage; the rigged sculpt is used only when the studio URL includes `?rig=1`. The atlas is a 2048×2048 RGBA PNG with 16 row-major 512 px tiles; frame `N` is column `N % 4`, row `N // 4`. The studio draws frame `0` only as a labelled inset. It is a camera turntable of one sculpt pose, not dance motion or mudra supervision.
+When artifacts are absent, `available` / `rigged` are `false`, URL/file/count fields are `null`, and the renderer falls back to the procedural 2D mannequin. When artifacts are present, the studio loads the rigged 3D sculpt by default and drives it from recorded pose landmarks. The atlas is a 2048×2048 RGBA PNG with 16 row-major 512 px tiles; frame `N` is column `N % 4`, row `N // 4`. The studio draws frame `0` only as a labelled inset. It is a camera turntable of one sculpt pose, not dance motion or mudra supervision.
 
 ### `GET /api/reference-model/atlas`
 Returns the fixed PNG bytes as `image/png`, or HTTP `404` when the atlas file is missing. It is served only from `data/imported_models/bharathanatyam-dancer/derived/`.
 
 ### `GET /api/reference-model/glb`
-Returns the locally auto-rigged skinned GLB bytes as `model/gltf-binary`, or HTTP `404` when either the GLB or its retarget manifest is missing. The file is served only from `data/imported_models/bharathanatyam-dancer/derived/`. When the studio URL includes `?rig=1`, the browser loader binds the 19 deform bones by name and rotates them from recorded `pose_world` joint directions; the default stage remains the procedural Canvas mannequin. Skin weights were derived locally from bone heat with nearest-segment fallback and are approximate. No finger animation is synthesized.
+Returns the locally auto-rigged skinned GLB bytes as `model/gltf-binary`, or HTTP `404` when either the GLB or its retarget manifest is missing. The file is served only from `data/imported_models/bharathanatyam-dancer/derived/`. When the assets are available, the browser loads the model by default, binds its 19 deform bones by name, and rotates them from recorded `pose_world` joint directions. If the model or renderer fails to load, the studio reports the issue and uses the procedural Canvas mannequin. Skin weights were derived locally from bone heat with nearest-segment fallback and are approximate. No finger animation is synthesized.
 
 ### `GET /api/demo-info`
 Returns `{ available, filename, stem, description }` for the optional local `data/samples/demo.mp3`. The file is gitignored; `available: false` is normal on a fresh clone.

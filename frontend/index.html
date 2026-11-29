@@ -65,20 +65,21 @@
       </div>
 
       <div class="hero-art">
-        <div class="hero-art-label"><span>Movement study 01</span><span>Adi tala · 8 beats</span></div>
+        <div class="hero-art-label"><span>Live 3D performance</span><span>Recorded adavu · beat-synced</span></div>
         <div class="hero-art-foot">
           <span class="stage-status"><i class="dot"></i><span id="stageStatus" class="pill-live">IDLE</span></span>
           <span id="stageSubtitle">A resting adavu pose, ready for your music.</span>
         </div>
         <div class="stage-wrap" id="stageWrap">
-          <canvas id="dancerCanvas" aria-label="Animated Bharatanatyam dancer generated from recorded movement"></canvas>
+          <canvas id="dancerCanvas" aria-label="2D Bharatanatyam pose preview used when the local 3D dancer is unavailable"></canvas>
           <div class="dancer3d-mount" id="dancer3dMount" aria-hidden="true"></div>
           <div class="stage-vignette" aria-hidden="true"></div>
           <div class="stage-hud top-left"><span id="stageAdavu">resting pose</span></div>
-          <div class="rig-status hidden" id="rigStatus">Rigged sculpt · recorded pose</div>
+          <div class="rig-status" id="rigStatus" role="status" aria-live="polite">Loading 3D dancer…</div>
           <div class="stage-hud top-right"><span id="stageTime">00:00.0</span></div>
+          <div class="stage-hud sub-right hidden" id="stageExpression"></div>
           <div class="beat-track" id="beatTrack" aria-label="Tala beat positions"></div>
-          <button class="stage-ref hidden" id="referenceToggle" type="button" aria-pressed="true" title="Toggle the static FBX sculpt reference; it is not dance motion">
+          <button class="stage-ref hidden" id="referenceToggle" type="button" aria-pressed="false" title="Toggle the static FBX sculpt reference; it is not dance motion">
             <i aria-hidden="true"></i> Source sculpt · static
           </button>
           <div class="stage-loading hidden" id="stageLoading">
@@ -267,7 +268,7 @@
         <article class="how-card reveal-scale process-step"><span class="how-num">01</span><div class="how-symbol sound-symbol" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div><h3>Listen</h3><p>Percussion, beats, tala phase and changing energy are estimated from your track.</p></article>
         <article class="how-card reveal-scale process-step"><span class="how-num">02</span><div class="how-symbol grid-symbol" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div><h3>Find the pulse</h3><p>Beats are aligned to a tala cycle so phrase choices have a musical frame.</p></article>
         <article class="how-card reveal-scale process-step"><span class="how-num">03</span><div class="how-symbol phrase-symbol" aria-hidden="true"><i></i><i></i><i></i></div><h3>Shape a phrase</h3><p>Recorded adavu units are selected, time-warped and joined at a steady frame rate.</p></article>
-        <article class="how-card reveal-scale process-step"><span class="how-num">04</span><div class="how-symbol hand-symbol" aria-hidden="true">अ</div><h3>Perform and inspect</h3><p>A virtual dancer follows the planned poses. Inspect timing, hand-shape labels and movement sources.</p></article>
+        <article class="how-card reveal-scale process-step"><span class="how-num">04</span><div class="how-symbol hand-symbol" aria-hidden="true">अ</div><h3>Perform and inspect</h3><p>A 3D Bharatanatyam dancer follows the planned poses. Inspect timing, hand-shape labels and movement sources.</p></article>
       </div>
       <div class="method-note slide-accent left"><span>One source, many signals</span><p>Music guides the rhythm planner. A trained mudra classifier can rank hand shapes from recorded poses; it does not generate choreography by itself.</p><a href="/api/model-info" target="_blank" rel="noopener">See model information <span aria-hidden="true">↗</span></a></div>
     </section>

@@ -15,6 +15,7 @@ Key invariants:
 
 from __future__ import annotations
 
+import contextlib
 import math
 from pathlib import Path
 from typing import Any
@@ -46,6 +47,9 @@ MAX_HAND_WRIST_DIST_TORSO = 0.35
 
 DEFAULT_POSE_MODEL = Path(__file__).resolve().parents[3] / "data" / "models" / "mediapipe" / "pose_landmarker_full.task"
 DEFAULT_HAND_MODEL = Path(__file__).resolve().parents[3] / "data" / "models" / "mediapipe" / "hand_landmarker.task"
+DEFAULT_FACE_MODEL = Path(__file__).resolve().parents[3] / "data" / "models" / "mediapipe" / "face_landmarker.task"
+
+FACE_LANDMARK_HEAD_INDICES = (0, 2, 5, 7, 8)
 
 
 def max_gap_frames_for_fps(fps: float, max_gap_ms: float = MAX_INTERP_GAP_MS) -> int:
@@ -409,10 +413,11 @@ def extract_clip_motion(
     beat_times_s: list[float] | None = None,
     pose_model: Path = DEFAULT_POSE_MODEL,
     hand_model: Path = DEFAULT_HAND_MODEL,
+    face_model: Path | None = DEFAULT_FACE_MODEL,
     max_seconds: float = 0.0,
 ) -> dict[str, Any]:
     """
-    Extract, normalize, and quality-check body & hand motion from a single adavu video.
+    Extract, normalize, and quality-check body, hand & facial-expression motion from a single adavu video.
     """
     cv2.setNumThreads(1)
     cap = cv2.VideoCapture(str(video_path))
@@ -435,12 +440,26 @@ def extract_clip_motion(
         num_hands=1,
         min_hand_detection_confidence=0.3,
     )
+    use_face = face_model is not None and Path(face_model).exists()
+    face_opts = (
+        mp_vision.FaceLandmarkerOptions(
+            base_options=mp_python.BaseOptions(model_asset_path=str(face_model)),
+            running_mode=mp_vision.RunningMode.IMAGE,
+            num_faces=1,
+            output_face_blendshapes=True,
+            min_face_detection_confidence=0.35,
+            min_face_presence_confidence=0.35,
+        )
+        if use_face
+        else None
+    )
 
     raw_img_lms: list[np.ndarray | None] = []
     raw_world_lms: list[np.ndarray | None] = []
     raw_valid: list[bool] = []
     raw_left_hands: list[np.ndarray | None] = []
     raw_right_hands: list[np.ndarray | None] = []
+    raw_faces: list[np.ndarray | None] = []
     swap_rejections = {"left": 0, "right": 0}
     overlapping_wrist_frames = 0
     torso_px_samples: list[float] = []
@@ -448,10 +467,14 @@ def extract_clip_motion(
     frame_idx = 0
     last_ts_ms = -1
 
-    with (
-        mp_vision.PoseLandmarker.create_from_options(pose_opts) as pose_lm,
-        mp_vision.HandLandmarker.create_from_options(hand_opts) as hand_lm,
-    ):
+    with contextlib.ExitStack() as stack:
+        pose_lm = stack.enter_context(mp_vision.PoseLandmarker.create_from_options(pose_opts))
+        hand_lm = stack.enter_context(mp_vision.HandLandmarker.create_from_options(hand_opts))
+        face_lm = (
+            stack.enter_context(mp_vision.FaceLandmarker.create_from_options(face_opts))
+            if face_opts is not None
+            else None
+        )
         while True:
             ok, bgr = cap.read()
             if not ok:
@@ -529,12 +552,39 @@ def extract_clip_motion(
 
                 raw_left_hands.append(lh_out)
                 raw_right_hands.append(rh_out)
+
+                face_out = None
+                if face_lm is not None:
+                    vis_pts = [img_arr[j, :2] for j in FACE_LANDMARK_HEAD_INDICES if img_arr[j, 3] >= 0.35]
+                    if vis_pts:
+                        head_xy = np.mean(vis_pts, axis=0)
+                        fx_c = int(head_xy[0] * width)
+                        fy_c = int(head_xy[1] * height - 0.06 * torso_px)
+                        f_sz = int(max(120, torso_px * 0.85))
+                        fx0, fy0 = max(0, fx_c - f_sz // 2), max(0, fy_c - f_sz // 2)
+                        fx1, fy1 = min(width, fx_c + f_sz // 2), min(height, fy_c + f_sz // 2)
+                        if fx1 - fx0 >= 48 and fy1 - fy0 >= 48:
+                            fcrop = np.ascontiguousarray(rgb[fy0:fy1, fx0:fx1])
+                            fcrop_rs = cv2.resize(fcrop, (256, 256), interpolation=cv2.INTER_LINEAR)
+                            fres = face_lm.detect(mp.Image(image_format=mp.ImageFormat.SRGB, data=fcrop_rs))
+                            if fres.face_blendshapes:
+                                bs = {b.category_name: float(b.score) for b in fres.face_blendshapes[0]}
+                                smile = float(np.clip(0.5 * (bs.get("mouthSmileLeft", 0.0) + bs.get("mouthSmileRight", 0.0)) * 1.15, 0.0, 1.0))
+                                brow_raise = float(np.clip(max(bs.get("browInnerUp", 0.0), 0.5 * (bs.get("browOuterUpLeft", 0.0) + bs.get("browOuterUpRight", 0.0))) * 1.4, 0.0, 1.0))
+                                brow_focus = float(np.clip(0.5 * (bs.get("browDownLeft", 0.0) + bs.get("browDownRight", 0.0)) * 1.5, 0.0, 1.0))
+                                blink = float(np.clip(0.5 * (bs.get("eyeBlinkLeft", 0.0) + bs.get("eyeBlinkRight", 0.0)) * 1.2, 0.0, 1.0))
+                                mouth_open = float(np.clip(bs.get("jawOpen", 0.0) * 1.4, 0.0, 1.0))
+                                gaze_x = float(np.clip(0.5 * ((bs.get("eyeLookOutLeft", 0.0) + bs.get("eyeLookInRight", 0.0)) - (bs.get("eyeLookOutRight", 0.0) + bs.get("eyeLookInLeft", 0.0))) * 1.1, -1.0, 1.0))
+                                gaze_y = float(np.clip(0.5 * ((bs.get("eyeLookUpLeft", 0.0) + bs.get("eyeLookUpRight", 0.0)) - (bs.get("eyeLookDownLeft", 0.0) + bs.get("eyeLookDownRight", 0.0))) * 1.1, -1.0, 1.0))
+                                face_out = np.array([smile, brow_raise, brow_focus, blink, mouth_open, gaze_x, gaze_y], dtype=float)
+                raw_faces.append(face_out)
             else:
                 raw_img_lms.append(None)
                 raw_world_lms.append(None)
                 raw_valid.append(False)
                 raw_left_hands.append(None)
                 raw_right_hands.append(None)
+                raw_faces.append(None)
 
             frame_idx += 1
 
@@ -622,6 +672,14 @@ def extract_clip_motion(
     lh_smooth_img = smooth_contiguous_runs(lh_seq, lh_mask, window=smooth_win, polyorder=2)
     rh_smooth_img = smooth_contiguous_runs(rh_seq, rh_mask, window=smooth_win, polyorder=2)
 
+    face_seq = np.full((n_frames, 7), np.nan, dtype=float)
+    face_mask = np.zeros(n_frames, dtype=bool)
+    for i in range(n_frames):
+        if raw_faces[i] is not None:
+            face_seq[i] = raw_faces[i]
+            face_mask[i] = True
+    face_smooth = smooth_contiguous_runs(face_seq, face_mask, window=smooth_win, polyorder=2)
+
     # Wrist-relative normalized 3D hand coords (in hand-palm scale or torso units)
     lh_rel = np.full_like(lh_smooth_img, np.nan)
     rh_rel = np.full_like(rh_smooth_img, np.nan)
@@ -698,6 +756,7 @@ def extract_clip_motion(
             "right_hand_img": np.round(rh_smooth_img[i, :, :2], 4).tolist() if rh_mask[i] else None,
             "left_hand_rel": np.round(lh_rel[i], 4).tolist() if lh_mask[i] else None,
             "right_hand_rel": np.round(rh_rel[i], 4).tolist() if rh_mask[i] else None,
+            "face_expr": np.round(face_smooth[i], 4).tolist() if face_mask[i] else None,
         })
 
     return {
@@ -716,6 +775,7 @@ def extract_clip_motion(
         "final_pose_valid_ratio": round(float(np.mean(valid_after_interp)), 4),
         "left_hand_detected_ratio": round(float(np.mean(lh_mask)), 4),
         "right_hand_detected_ratio": round(float(np.mean(rh_mask)), 4),
+        "face_detected_ratio": round(float(np.mean(face_mask)), 4),
         "hand_swap_check": {
             "left_swap_rejections": swap_rejections["left"],
             "right_swap_rejections": swap_rejections["right"],

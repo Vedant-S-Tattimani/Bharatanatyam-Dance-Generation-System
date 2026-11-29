@@ -81,6 +81,24 @@ def _hand_pair_distance(
     return float(np.mean(dists)) if dists else 0.15
 
 
+def _normalized_target_energy(
+    energy_curve: list[float] | None,
+    fraction: float,
+    song_intensity: float | None = None,
+) -> float | None:
+    """Map local song RMS energy onto the adavu energy range [0.35..0.90] so dynamic peaks select vigorous adavus."""
+    raw = _energy_at(energy_curve, fraction)
+    if raw is None or not energy_curve:
+        return None
+    lo = float(min(energy_curve))
+    hi = float(max(energy_curve))
+    span = hi - lo
+    rel = (raw - lo) / span if span > 0.04 else raw
+    base = float(song_intensity) if song_intensity is not None else raw
+    blended = 0.45 * base + 0.55 * rel
+    return float(np.clip(0.35 + 0.55 * blended, 0.35, 0.92))
+
+
 def _select_unit_sequence(
     units: list[dict[str, Any]],
     song_beats: list[dict[str, Any]],
@@ -95,6 +113,7 @@ def _select_unit_sequence(
     mudra_weight: float = 0.35,
     transition_prior: Any | None = None,
     transition_weight: float = 0.35,
+    song_intensity: float | None = None,
 ) -> list[dict[str, Any]]:
     """Greedily schedule phrase units over song beat windows optimizing tempo, pose, hand continuity, and variety."""
     excluded_norm = {s.lower() for s in (exclude_stems or set()) if s}
@@ -135,9 +154,10 @@ def _select_unit_sequence(
             if w_end <= w_start:
                 break
         n_intervals = w_end - w_start
-        target_energy = _energy_at(
+        target_energy = _normalized_target_energy(
             energy_curve,
             beat_times[w_start] / max(song_duration_s, beat_times[-1], 1e-6),
+            song_intensity=song_intensity,
         )
         best_score = float("inf")
         best_unit: dict[str, Any] | None = None
@@ -166,6 +186,15 @@ def _select_unit_sequence(
                 repeat_pen += 0.45
             if u["source_stem"] in recent_stems[-3:]:
                 repeat_pen += 0.30
+            if len(recent_stems) >= 2 and u["source_stem"] == recent_stems[-1] == recent_stems[-2]:
+                # Prevent an entire multi-phrase song from looping one single video clip.
+                stem_streak = 0
+                for s in reversed(recent_stems):
+                    if s == u["source_stem"]:
+                        stem_streak += 1
+                    else:
+                        break
+                repeat_pen += 0.45 * (stem_streak - 1)
             energy_pen = (
                 abs(ADAVU_ENERGY.get(u["adavu"], 0.5) - target_energy) * 0.9
                 if target_energy is not None else 0.0
@@ -236,6 +265,74 @@ def _select_unit_sequence(
     return schedule
 
 
+def _build_beat_locked_warp(
+    src_beats_s: list[float],
+    target_beats_s: list[float],
+    unit_t0: float,
+    foot_strikes: list[dict[str, Any]] | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Build a strictly monotonic piecewise-linear time-warp (target_anchors -> src_rel_anchors)
+    that keeps phrase boundaries locked to target_beats_s while phase-locking recorded foot
+    strikes directly onto their nearest song beats cleanly.
+    """
+    sb_rel = np.asarray(src_beats_s, dtype=float) - unit_t0
+    tb = np.asarray(target_beats_s, dtype=float)
+    if len(sb_rel) < 2 or len(tb) < 2 or not foot_strikes:
+        return tb, sb_rel
+
+    beat_period = float(np.median(np.diff(tb))) if len(tb) >= 2 else 0.5
+    min_gap_tgt = max(0.10, 0.35 * beat_period)
+    min_gap_src = 0.08
+
+    pairs: list[tuple[float, float]] = [(float(tb[0]), float(sb_rel[0]))]
+    for st in foot_strikes:
+        st_rel = float(st["time_s"]) - unit_t0
+        if st_rel <= float(sb_rel[0]) + min_gap_src or st_rel >= float(sb_rel[-1]) - min_gap_src:
+            continue
+        approx_tgt = float(np.interp(st_rel, sb_rel, tb))
+        snapped_tgt = float(min(tb, key=lambda b: abs(float(b) - approx_tgt)))
+        if snapped_tgt <= float(tb[0]) + min_gap_tgt or snapped_tgt >= float(tb[-1]) - min_gap_tgt:
+            continue
+        pairs.append((snapped_tgt, st_rel))
+    pairs.append((float(tb[-1]), float(sb_rel[-1])))
+
+    # Sort & enforce strict monotonicity and smooth playback rate [0.30x .. 3.20x]
+    pairs.sort(key=lambda p: p[0])
+    cleaned: list[tuple[float, float]] = [pairs[0]]
+    end_tgt, end_src = pairs[-1]
+    for tgt_a, src_a in pairs[1:-1]:
+        prev_tgt, prev_src = cleaned[-1]
+        dt_t = tgt_a - prev_tgt
+        ds_s = src_a - prev_src
+        rem_t = end_tgt - tgt_a
+        rem_s = end_src - src_a
+        if dt_t < min_gap_tgt or ds_s < min_gap_src or rem_t < min_gap_tgt or rem_s < min_gap_src:
+            continue
+        rate_in = ds_s / max(dt_t, 1e-4)
+        rate_out = rem_s / max(rem_t, 1e-4)
+        if 0.30 <= rate_in <= 3.20 and 0.30 <= rate_out <= 3.20:
+            cleaned.append((tgt_a, src_a))
+    cleaned.append((end_tgt, end_src))
+
+    # Re-introduce unanchored interior beat ticks along the strike-aligned contour
+    # Snapshot sorted baseline BEFORE appending so np.interp receives strictly sorted xp.
+    base_tgts = [p[0] for p in cleaned]
+    base_srcs = [p[1] for p in cleaned]
+    for k in range(1, len(tb) - 1):
+        bt = float(tb[k])
+        if any(abs(bt - at) < min_gap_tgt for at in base_tgts):
+            continue
+        src_at_bt = float(np.interp(bt, base_tgts, base_srcs))
+        cleaned.append((bt, src_at_bt))
+    cleaned.sort(key=lambda p: p[0])
+
+    return (
+        np.array([p[0] for p in cleaned], dtype=float),
+        np.array([p[1] for p in cleaned], dtype=float),
+    )
+
+
 def _sample_unit_at_times(
     unit_frames: list[dict[str, Any]],
     unit_t0: float,
@@ -243,14 +340,16 @@ def _sample_unit_at_times(
     target_beats_s: list[float],
     out_times: np.ndarray,
     travel_offset: float,
+    warp_tb: np.ndarray | None = None,
+    warp_sb_rel: np.ndarray | None = None,
 ) -> list[dict[str, Any]]:
     """Sample a phrase unit on explicit constant-FPS timestamps without inventing missing hand poses."""
     if len(out_times) == 0:
         return []
 
     src_rel_times = np.array([float(fr["t"]) - unit_t0 for fr in unit_frames], dtype=float)
-    sb = np.asarray(src_beats_s, dtype=float) - unit_t0
-    tb = np.asarray(target_beats_s, dtype=float)
+    sb = warp_sb_rel if warp_sb_rel is not None else (np.asarray(src_beats_s, dtype=float) - unit_t0)
+    tb = warp_tb if warp_tb is not None else np.asarray(target_beats_s, dtype=float)
     mapped_src_rel = np.interp(out_times, tb, sb)
 
     src_pose = np.array([fr["pose_world"] for fr in unit_frames], dtype=float)
@@ -288,6 +387,12 @@ def _sample_unit_at_times(
         else:
             rh_out = unit_frames[i0 if alpha < 0.5 else i1].get("right_hand_rel")
 
+        fe0, fe1 = unit_frames[i0].get("face_expr"), unit_frames[i1].get("face_expr")
+        if fe0 is not None and fe1 is not None:
+            fe_out = np.round((1.0 - alpha) * np.asarray(fe0, dtype=float) + alpha * np.asarray(fe1, dtype=float), 4).tolist()
+        else:
+            fe_out = unit_frames[i0 if alpha < 0.5 else i1].get("face_expr")
+
         sampled.append({
             "t": round(float(out_t), 4),
             "pose_world": np.round(pose, 4).tolist(),
@@ -297,6 +402,7 @@ def _sample_unit_at_times(
             "foot_r_y": round(fr_y, 4),
             "left_hand_rel": lh_out,
             "right_hand_rel": rh_out,
+            "face_expr": fe_out,
         })
     return sampled
 
@@ -348,8 +454,8 @@ def _blend_boundary_symmetric(
         frames[idx]["pose_world"] = np.round((1.0 - ease) * cur_p + ease * p_mid, 4).tolist()
         frames[idx]["travel_x"] = round((1.0 - ease) * float(frames[idx]["travel_x"]) + ease * tx_mid, 4)
 
-    # Symmetric hand crossfade ONLY over detected pairs (never invent hands!)
-    for key in ("left_hand_rel", "right_hand_rel"):
+    # Symmetric hand & face expression crossfade ONLY over detected pairs (never invent missing signals!)
+    for key in ("left_hand_rel", "right_hand_rel", "face_expr"):
         hp0 = f_prev.get(key)
         hn0 = f_next.get(key)
         if hp0 is None or hn0 is None:
@@ -463,8 +569,8 @@ def _map_planned_foot_strikes(
                 st for st in m_data.get("foot_strikes", [])
                 if u["start_frame"] <= int(st["frame"]) <= u["end_frame"]
             ]
-        sb = np.asarray(item["src_beats_s"], dtype=float)
-        tb = np.asarray(item["target_beats_s"], dtype=float)
+        sb = np.asarray(item.get("warp_src_s") or item["src_beats_s"], dtype=float)
+        tb = np.asarray(item.get("warp_tgt_s") or item["target_beats_s"], dtype=float)
         for st in unit_strikes:
             st_t = float(st["time_s"])
             if st_t < sb[0] - 0.05 or st_t > sb[-1] + 0.05:
@@ -523,6 +629,7 @@ def plan_choreography(
     song_bpm = float(audio_analysis.get("bpm_median") or 90.0)
     units = catalogue.get("units", [])
 
+    affect = audio_analysis.get("affect") or {}
     schedule = _select_unit_sequence(
         units=units,
         song_beats=song_beats,
@@ -537,6 +644,7 @@ def plan_choreography(
         mudra_weight=mudra_weight,
         transition_prior=transition_prior,
         transition_weight=transition_weight,
+        song_intensity=affect.get("intensity_score"),
     )
     if not schedule:
         raise RuntimeError("No matching phrase units available in catalogue for the song beat grid.")
@@ -575,6 +683,21 @@ def plan_choreography(
         next_start_tx = float(u_frames[0].get("travel_x") or 0.0)
         offset = max(-1.5, min(1.5, prev_travel_end)) - next_start_tx
 
+        unit_strikes = unit.get("foot_strikes")
+        if unit_strikes is None:
+            unit_strikes = [
+                st for st in motion_cache[unit["motion_path"]].get("foot_strikes", [])
+                if unit["start_frame"] <= int(st["frame"]) <= unit["end_frame"]
+            ]
+        warp_tb, warp_sb_rel = _build_beat_locked_warp(
+            src_beats_s=item["src_beats_s"],
+            target_beats_s=item["target_beats_s"],
+            unit_t0=u_t0,
+            foot_strikes=unit_strikes,
+        )
+        item["warp_tgt_s"] = warp_tb.tolist()
+        item["warp_src_s"] = (warp_sb_rel + u_t0).tolist()
+
         sampled = _sample_unit_at_times(
             unit_frames=u_frames,
             unit_t0=u_t0,
@@ -582,6 +705,8 @@ def plan_choreography(
             target_beats_s=item["target_beats_s"],
             out_times=slice_times,
             travel_offset=offset,
+            warp_tb=warp_tb,
+            warp_sb_rel=warp_sb_rel,
         )
         for fr in sampled:
             fr["adavu"] = unit["adavu"]

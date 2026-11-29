@@ -270,6 +270,37 @@ def _apply_tempo_octave_check(
     return raw_beats, "unchanged"
 
 
+def _snap_beats_to_percussive_onsets(
+    raw_beats: np.ndarray,
+    onset_env: np.ndarray,
+    sr: int,
+    hop: int = HOP,
+    max_shift_s: float = 0.042,
+) -> np.ndarray:
+    """Refine DP beat ticks onto crisp local percussive onset transients within +/- max_shift_s."""
+    if len(raw_beats) == 0 or len(onset_env) < 3:
+        return raw_beats
+    rad_frames = max(1, int(round(max_shift_s * sr / hop)))
+    med_env = float(np.median(onset_env)) if len(onset_env) else 0.0
+    snapped = np.array(raw_beats, dtype=float, copy=True)
+    for i, bt in enumerate(raw_beats):
+        c = int(round(float(bt) * sr / hop))
+        lo = max(0, c - rad_frames)
+        hi = min(len(onset_env), c + rad_frames + 1)
+        if hi <= lo:
+            continue
+        win = onset_env[lo:hi]
+        pk_rel = int(np.argmax(win))
+        pk_val = float(win[pk_rel])
+        cur_val = float(onset_env[min(max(0, c), len(onset_env) - 1)])
+        if pk_val > max(cur_val * 1.18, med_env * 1.25):
+            cand_t = float((lo + pk_rel) * hop / sr)
+            if abs(cand_t - float(bt)) <= max_shift_s:
+                if i == 0 or cand_t > snapped[i - 1] + 0.12:
+                    snapped[i] = cand_t
+    return snapped
+
+
 def analyze_audio(
     audio_path: Path,
     tala_name: str = "adi",
@@ -301,6 +332,7 @@ def analyze_audio(
         units="frames",
     )
     raw_beats = librosa.frames_to_time(beat_frames, sr=sr, hop_length=HOP)
+    raw_beats = _snap_beats_to_percussive_onsets(raw_beats, onset_env, sr=sr, hop=HOP)
     octave_note = "disabled"
     if use_tempo_octave_check:
         raw_beats, octave_note = _apply_tempo_octave_check(raw_beats, onset_env, y_perc=y_perc, sr=sr, hop=HOP)
@@ -331,12 +363,19 @@ def analyze_audio(
 
     # Onsets and RMS energy curve
     perc_onsets = librosa.onset.onset_detect(y=y_perc, sr=sr, hop_length=HOP, units="time")
+    if len(perc_onsets) and len(onset_env):
+        onset_f = np.clip(librosa.time_to_frames(perc_onsets, sr=sr, hop_length=HOP), 0, len(onset_env) - 1)
+        onset_vals = onset_env[onset_f]
+        thresh = float(np.percentile(onset_vals, 55)) if len(onset_vals) >= 4 else 0.0
+        strong_onsets = [round(float(t), 4) for t, v in zip(perc_onsets, onset_vals) if float(v) >= thresh]
+    else:
+        strong_onsets = []
     rms_curve = librosa.feature.rms(y=y_mix, hop_length=HOP)[0]
     rms_max = float(rms_curve.max()) if len(rms_curve) and float(rms_curve.max()) > 0 else 1.0
     rms_norm = rms_curve / rms_max
 
     # Additive affect / intensity estimate. This is a transparent heuristic over
-    # RMS loudness, onset density and tempo, NOT an emotion classifier.
+    # RMS loudness, spectral brightness, onset density and tempo, NOT an emotion classifier.
     n_energy_bins = 32
     if len(rms_norm):
         bin_edges = np.linspace(0, len(rms_norm), n_energy_bins + 1).astype(int)
@@ -347,30 +386,66 @@ def analyze_audio(
         ]
     else:
         energy_curve = [0.0] * n_energy_bins
+
+    # Spectral centroid (brightness contour) and percussive onset contour for musical patterns
+    if len(y_mix) >= HOP:
+        centroid = librosa.feature.spectral_centroid(y=y_mix, sr=sr, hop_length=HOP)[0]
+        c_norm = np.clip((centroid - 500.0) / 3500.0, 0.0, 1.0)
+        c_edges = np.linspace(0, len(c_norm), n_energy_bins + 1).astype(int)
+        brightness_curve = [
+            round(float(c_norm[c_edges[i] : c_edges[i + 1]].mean()), 4)
+            if c_edges[i + 1] > c_edges[i] else 0.0
+            for i in range(n_energy_bins)
+        ]
+        brightness_mean = round(float(np.mean(brightness_curve)), 4)
+    else:
+        brightness_curve = [0.0] * n_energy_bins
+        brightness_mean = 0.0
+
     energy_mean = float(np.mean(energy_curve))
     energy_peak = float(np.max(energy_curve))
     onset_density_10s = round(len(perc_onsets) / max(duration_s, 1.0) * 10.0, 2)
     intensity_score = (
-        0.55 * energy_mean
+        0.50 * energy_mean
         + 0.25 * min(onset_density_10s / 12.0, 1.0)
-        + 0.20 * min(max(bpm_median, 0.0) / 160.0, 1.0)
+        + 0.15 * min(max(bpm_median, 0.0) / 160.0, 1.0)
+        + 0.10 * brightness_mean
     )
     if intensity_score < 0.28:
         affect_label = "calm"
+        rasa_hint = "Shanta (serene)"
     elif intensity_score < 0.48:
         affect_label = "flowing"
+        rasa_hint = "Shringara (graceful)"
     elif intensity_score < 0.68:
         affect_label = "bright"
+        rasa_hint = "Hasya (joyful)"
     else:
         affect_label = "driving"
+        rasa_hint = "Veera (vigorous)"
     affect = {
         "label": affect_label,
+        "rasa_hint": rasa_hint,
         "intensity_score": round(intensity_score, 4),
         "energy_mean": round(energy_mean, 4),
         "energy_peak": round(energy_peak, 4),
         "dynamic_range": round(energy_peak - energy_mean, 4),
+        "brightness_mean": brightness_mean,
         "onset_density_per_10s": onset_density_10s,
-        "basis": "heuristic RMS loudness + onset density + tempo (not an emotion classifier)",
+        "basis": "heuristic RMS loudness + spectral brightness + onset density + tempo (not an emotion classifier)",
+    }
+
+    if len(beat_times) >= 3:
+        ibis_all = np.diff(beat_times)
+        tempo_stability = round(float(max(0.0, 1.0 - np.std(ibis_all) / max(float(np.mean(ibis_all)), 1e-4))), 4)
+    else:
+        tempo_stability = 1.0
+    musical_patterns = {
+        "tempo_stability": tempo_stability,
+        "brightness_mean": brightness_mean,
+        "dynamic_range": round(energy_peak - energy_mean, 4),
+        "rhythmic_density_per_10s": onset_density_10s,
+        "tala_cycles_estimated": round(len(beat_times) / max(tala.beats, 1), 2),
     }
 
     beat_records = []
@@ -407,7 +482,10 @@ def analyze_audio(
         "beat_count": len(beat_records),
         "onset_count": int(len(perc_onsets)),
         "perc_onsets_s": [round(float(t), 4) for t in perc_onsets],
+        "strong_onsets_s": strong_onsets,
         "energy_curve": energy_curve,
+        "brightness_curve": brightness_curve,
+        "musical_patterns": musical_patterns,
         "affect": affect,
         "beats": beat_records,
     }

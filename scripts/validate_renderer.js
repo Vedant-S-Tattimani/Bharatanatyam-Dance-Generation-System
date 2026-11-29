@@ -21,16 +21,19 @@ assert(
 );
 assert(source.includes("'/api/reference-model'"), 'static FBX reference endpoint is missing');
 assert(source.includes('function drawSourceSculpt('), 'static FBX atlas inset is missing');
-assert(source.includes('state.dancer3DActive'), 'rigged sculpt stage switching is missing');
-assert(source.includes('if (info.rigged && rigOptIn)'), 'opt-in rigged sculpt loading is missing');
-assert(source.includes("rig=1"), 'rigged sculpt opt-in flag is missing');
+assert(source.includes('state.dancer3DActive'), '3D stage switching is missing');
+assert(source.includes('async function initDancer3D('), 'default 3D dancer init is missing');
+assert(source.includes('function showDancerFallback(reason)'), '2D fallback status is missing');
+assert(source.includes("'3D dancer · recorded poses'"), '3D dancer status is missing');
+assert(source.includes("'3D unavailable · 2D pose preview'"), '3D failure is not surfaced');
 const indexSource = fs.readFileSync(path.resolve(__dirname, '..', 'frontend', 'index.html'), 'utf8');
 assert(indexSource.includes('type="importmap"'), 'Three.js import map is missing');
-assert(indexSource.includes('assets/dancer3d.js'), 'rigged sculpt module is missing');
-assert(indexSource.includes('id="dancer3dMount"'), 'rigged sculpt mount is missing');
+assert(indexSource.includes('assets/dancer3d.js'), '3D dancer module is missing');
+assert(indexSource.includes('id="dancer3dMount"'), '3D dancer mount is missing');
 const rigSource = fs.readFileSync(path.resolve(__dirname, '..', 'frontend', 'assets', 'dancer3d.js'), 'utf8');
-assert(rigSource.includes('renderer.render(scene, camera)'), 'rigged sculpt render call is missing');
-assert(rigSource.includes('function nodeNameKeys('), 'GLTFLoader bone-name normalization is missing');
+assert(rigSource.includes('renderer.render(scene, camera)'), '3D dancer render call is missing');
+assert(rigSource.includes('function buildDancer('), 'articulated 3D dancer builder is missing');
+assert(rigSource.includes('function extractPoints('), 'pose_world grounding/scaling is missing');
 
 const ops = {
   counts: Object.create(null),
@@ -135,6 +138,7 @@ function makeElement(id = '') {
     pause() {},
     scrollIntoView() {},
     setAttribute(name, value) { this.attributes[name] = value; },
+    removeAttribute(name) { delete this.attributes[name]; },
     getAttribute(name) { return Object.prototype.hasOwnProperty.call(this.attributes, name) ? this.attributes[name] : null; },
     focus() {},
     querySelector(selector) { return makeElement(selector); },
@@ -205,6 +209,14 @@ const window = {
   IntersectionObserver: FakeIntersectionObserver,
   ResizeObserver: undefined,
 };
+let dancerLoads = 0;
+let dancerUpdates = 0;
+window.NrityaDancer3D = {
+  async load() { dancerLoads += 1; },
+  resize() {},
+  update() { dancerUpdates += 1; },
+  dispose() {},
+};
 
 let tickFn = null;
 function requestAnimationFrame(cb) {
@@ -220,6 +232,8 @@ async function fakeFetch(url = '') {
         frame_count: 16,
         grid: { columns: 4, rows: 4 },
         tile_size: 512,
+        rigged: true,
+        rig: { available: true, glb_url: '/api/reference-model/glb', manifest: {} },
       }
     : {};
   return {
@@ -243,23 +257,38 @@ const sandbox = {
   fetch: fakeFetch,
 };
 
-vm.createContext(sandbox);
-vm.runInContext(source, sandbox, { filename: srcPath });
-assert(typeof tickFn === 'function', 'boot did not schedule the animation tick');
-tickFn(1000);
+async function validate() {
+  vm.createContext(sandbox);
+  vm.runInContext(source, sandbox, { filename: srcPath });
+  assert(typeof tickFn === 'function', 'boot did not schedule the animation tick');
+  tickFn(1000);
+  await new Promise((resolve) => setImmediate(resolve));
 
-const c = ops.counts;
-assert((c.setTransform || 0) >= 1, 'canvas was not resized');
-assert((c.fillRect || 0) >= 1, 'stage background was not drawn');
-assert((c.linearGradient || 0) >= 3, 'stage gradients were not drawn');
-assert((c.radialGradient || 0) >= 3, 'face and floor gradients were not drawn');
-assert(ops.mannequinFills >= 12, `mannequin geometry too sparse: ${ops.mannequinFills} shaded fills`);
-assert((c.ellipse || 0) >= 15, `mannequin curves too sparse: ${c.ellipse || 0} ellipses`);
-assert(ops.handStrokes >= 42, `genuine hand landmarks were not drawn: ${ops.handStrokes} strokes`);
-assert((c.drawImage || 0) >= 1, 'FBX-derived static sculpt atlas was not drawn');
+  assert.strictEqual(dancerLoads, 1, 'available 3D dancer was not loaded by default');
+  assert(dancerUpdates >= 1, '3D dancer was not given the initial recorded pose');
+  assert.strictEqual(elements.get('rigStatus').textContent, '3D dancer · recorded poses');
+  assert.strictEqual(ops.counts.drawImage || 0, 0, 'static reference atlas should stay hidden by default on 3D stage');
 
-console.log(
-  `VERDICT: PASS · ${c.fill || 0} fills, ${c.stroke || 0} strokes, ` +
-  `${c.ellipse || 0} ellipses, ${ops.mannequinFills} mannequin fills, ` +
-  `${ops.handStrokes} hand-landmark strokes, ${c.drawImage || 0} atlas draws`
-);
+  // Toggle static reference on and tick once, then check 2D fallback rendering as well.
+  const refBtn = elements.get('referenceToggle');
+  if (typeof refBtn._click === 'function') refBtn._click();
+  const c = ops.counts;
+  assert((c.setTransform || 0) >= 1, 'canvas was not resized');
+  assert((c.fillRect || 0) >= 1, 'stage background was not drawn');
+  assert((c.linearGradient || 0) >= 3, 'stage gradients were not drawn');
+  assert((c.radialGradient || 0) >= 3, 'face and floor gradients were not drawn');
+  assert(ops.mannequinFills >= 12, `mannequin geometry too sparse: ${ops.mannequinFills} shaded fills`);
+  assert((c.ellipse || 0) >= 15, `mannequin curves too sparse: ${c.ellipse || 0} ellipses`);
+  assert(ops.handStrokes >= 42, `genuine hand landmarks were not drawn: ${ops.handStrokes} strokes`);
+
+  console.log(
+    `VERDICT: PASS · default 3D load, ${c.fill || 0} fills, ${c.stroke || 0} strokes, ` +
+    `${c.ellipse || 0} ellipses, ${ops.mannequinFills} mannequin fills, ` +
+    `${ops.handStrokes} hand-landmark strokes, ${c.drawImage || 0} atlas draws`
+  );
+}
+
+validate().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});

@@ -28,6 +28,9 @@
     full: null,
     frames: [],
     beats: [],
+    strongOnsets: [],
+    timelineEvents: [],
+    affect: null,
     talaBeats: 8,
     tempo: 1,
     allowed: new Set(),
@@ -40,7 +43,7 @@
     lastBeatIndex: -1,
     referenceAtlas: null,
     referenceInfo: null,
-    showReference: true,
+    showReference: false,
     dancer3D: null,
     dancer3DActive: false,
     rigInfo: null,
@@ -544,13 +547,82 @@
     return dt >= 0 && dt < 0.38 ? 1 - dt / 0.38 : 0;
   }
 
+  function onsetPulseAt(t) {
+    if (!state.strongOnsets.length) return 0;
+    let last = -1;
+    for (const ot of state.strongOnsets) {
+      if (ot <= t + 0.02) last = ot;
+      else break;
+    }
+    if (last < 0) return 0;
+    const dt = t - last;
+    return dt >= 0 && dt < 0.22 ? 1 - dt / 0.22 : 0;
+  }
+
+  function lerpVecList(a, b, alpha) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return a || b || null;
+    const out = new Array(a.length);
+    for (let i = 0; i < a.length; i++) {
+      out[i] = [
+        a[i][0] + (b[i][0] - a[i][0]) * alpha,
+        a[i][1] + (b[i][1] - a[i][1]) * alpha,
+        a[i][2] + (b[i][2] - a[i][2]) * alpha,
+      ];
+    }
+    return out;
+  }
+
   function frameAtTime(t) {
     if (!state.frames.length) return { frame: IDLE_FRAME, waiting: false, idle: true };
     const t0 = Number(state.frames[0].t) || 0;
     const fps = Number((state.full && state.full.fps) || (state.job && state.job.fps) || 30) || 30;
-    if (t < t0 - 0.001) return { frame: state.frames[0], waiting: true, idle: false };
-    const idx = clamp(Math.round((t - t0) * fps), 0, state.frames.length - 1);
-    return { frame: state.frames[idx], waiting: false, idle: false };
+    if (t < t0 - 0.001) {
+      // Smoothly transition from resting pose into frame 0 instead of freezing before the first beat.
+      const lead = clamp(t / Math.max(t0, 0.001), 0, 1);
+      const ease = 0.5 - 0.5 * Math.cos(Math.PI * lead);
+      const first = state.frames[0];
+      return {
+        frame: {
+          ...first,
+          pose_world: lerpVecList(IDLE_FRAME.pose_world, first.pose_world, ease),
+          travel_x: (Number(first.travel_x) || 0) * ease,
+          jump_y: (Number(first.jump_y) || 0) * ease,
+        },
+        waiting: true,
+        idle: false,
+      };
+    }
+    const fPos = clamp((t - t0) * fps, 0, state.frames.length - 1);
+    const i0 = Math.floor(fPos);
+    const i1 = Math.min(state.frames.length - 1, i0 + 1);
+    const alpha = fPos - i0;
+    if (alpha < 0.02 || i0 === i1) {
+      return { frame: state.frames[i0], waiting: false, idle: false };
+    }
+    const f0 = state.frames[i0];
+    const f1 = state.frames[i1];
+    return {
+      frame: {
+        ...f0,
+        t,
+        pose_world: lerpVecList(f0.pose_world, f1.pose_world, alpha),
+        travel_x: (Number(f0.travel_x) || 0) + ((Number(f1.travel_x) || 0) - (Number(f0.travel_x) || 0)) * alpha,
+        jump_y: (Number(f0.jump_y) || 0) + ((Number(f1.jump_y) || 0) - (Number(f0.jump_y) || 0)) * alpha,
+        foot_l_y: (Number(f0.foot_l_y) || 0) + ((Number(f1.foot_l_y) || 0) - (Number(f0.foot_l_y) || 0)) * alpha,
+        foot_r_y: (Number(f0.foot_r_y) || 0) + ((Number(f1.foot_r_y) || 0) - (Number(f0.foot_r_y) || 0)) * alpha,
+        left_hand_rel: f0.left_hand_rel && f1.left_hand_rel
+          ? lerpVecList(f0.left_hand_rel, f1.left_hand_rel, alpha)
+          : (alpha < 0.5 ? f0.left_hand_rel : f1.left_hand_rel),
+        right_hand_rel: f0.right_hand_rel && f1.right_hand_rel
+          ? lerpVecList(f0.right_hand_rel, f1.right_hand_rel, alpha)
+          : (alpha < 0.5 ? f0.right_hand_rel : f1.right_hand_rel),
+        face_expr: Array.isArray(f0.face_expr) && Array.isArray(f1.face_expr) && f0.face_expr.length === f1.face_expr.length
+          ? f0.face_expr.map((v, k) => Number(v) + (Number(f1.face_expr[k]) - Number(v)) * alpha)
+          : (alpha < 0.5 ? (f0.face_expr || null) : (f1.face_expr || null)),
+      },
+      waiting: false,
+      idle: false,
+    };
   }
 
   function currentBeatIndex(t) {
@@ -563,13 +635,35 @@
     return idx;
   }
 
+  function activeEventAt(t) {
+    if (!state.timelineEvents.length) return null;
+    let chosen = state.timelineEvents[0];
+    for (const ev of state.timelineEvents) {
+      if (Number(ev.time_s) <= t + 0.03) chosen = ev;
+      else break;
+    }
+    return chosen;
+  }
+
   function updateHUD(t, info) {
     const frame = info.frame;
+    const ev = info.idle ? null : activeEventAt(t);
+    const mudraTag = ev && Array.isArray(ev.mudra_labels) && ev.mudra_labels.length
+      ? ` · ${ev.mudra_labels.join(' / ').replace(/_/g, ' ')}`
+      : '';
     if (info.idle) {
       $('stageAdavu').textContent = frame.adavu || 'resting pose';
+      $('stageExpression').classList.add('hidden');
     } else {
       const conf = frame.confirmed === false ? ' · unconfirmed' : '';
-      $('stageAdavu').textContent = `${frame.adavu || '—'}${conf}`;
+      $('stageAdavu').textContent = `${frame.adavu || '—'}${mudraTag}${conf}`;
+      const rasa = state.affect && (state.affect.rasa_hint || state.affect.label);
+      if (rasa) {
+        $('stageExpression').textContent = String(rasa);
+        $('stageExpression').classList.remove('hidden');
+      } else {
+        $('stageExpression').classList.add('hidden');
+      }
     }
     $('stageTime').textContent = fmtTime(t);
     $('timeNow').textContent = fmtTime(t);
@@ -606,9 +700,19 @@
     const t = state.frames.length ? Number(audio.currentTime) || 0 : 0;
     const info = frameAtTime(t);
     const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const beatIdx = currentBeatIndex(t);
+    const activeBeat = beatIdx >= 0 ? state.beats[beatIdx] : null;
     drawStage(info.frame, t, info.idle && !reducedMotion ? ts / 1000 : 0);
     if (state.dancer3DActive && state.dancer3D && typeof state.dancer3D.update === 'function') {
-      state.dancer3D.update(info.frame);
+      state.dancer3D.update(info.frame, {
+        beatPulse: beatPulseAt(t),
+        onsetPulse: onsetPulseAt(t),
+        idlePhase: info.idle && !reducedMotion ? ts / 1000 : 0,
+        clockS: reducedMotion ? 0 : ts / 1000,
+        isSam: Boolean(activeBeat && activeBeat.is_sam),
+        beatEnergy: activeBeat ? Number(activeBeat.energy) || 0.35 : (state.affect ? Number(state.affect.energy_mean) || 0.35 : 0.35),
+        affectLabel: (state.affect && state.affect.label) || 'flowing',
+      });
     }
     updateHUD(t, info);
     if (!reducedMotion) heroWaveTick(ts);
@@ -777,20 +881,35 @@
     return window.NrityaDancer3D || null;
   }
 
-  async function loadRiggedSculpt(info) {
-    const api = await waitForDancer3D();
-    const rig = info && info.rig;
-    if (!api || !rig || !rig.available || !rig.glb_url || !rig.manifest) return;
-    await api.load({
-      mount: $('dancer3dMount'),
-      url: rig.glb_url,
-      manifest: rig.manifest,
-    });
-    api.resize(canvasW, canvasH);
-    api.update(state.frames.length ? state.frames[0] : IDLE_FRAME);
-    state.dancer3D = api;
-    state.dancer3DActive = true;
-    state.rigInfo = rig;
+  async function initDancer3D() {
+    $('rigStatus').textContent = 'Loading 3D dancer…';
+    $('rigStatus').classList.remove('hidden');
+    try {
+      const api = await waitForDancer3D();
+      if (!api) throw new Error('The 3D renderer did not load');
+      await api.load({ mount: $('dancer3dMount') });
+      api.resize(canvasW, canvasH);
+      api.update(state.frames.length ? state.frames[0] : IDLE_FRAME, { beatPulse: 0, idlePhase: 0 });
+      state.dancer3D = api;
+      state.dancer3DActive = true;
+      state.rigInfo = { articulated: true };
+      $('rigStatus').textContent = '3D dancer · recorded poses';
+      $('rigStatus').removeAttribute('title');
+      $('rigStatus').classList.remove('hidden');
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      showDancerFallback(reason);
+    }
+  }
+
+  function showDancerFallback(reason) {
+    const api = state.dancer3D || window.NrityaDancer3D;
+    if (api && typeof api.dispose === 'function') api.dispose();
+    state.dancer3D = null;
+    state.dancer3DActive = false;
+    state.rigInfo = null;
+    $('rigStatus').textContent = '3D unavailable · 2D pose preview';
+    $('rigStatus').title = reason;
     $('rigStatus').classList.remove('hidden');
   }
 
@@ -814,18 +933,9 @@
         state.referenceAtlas = null;
         $('referenceToggle').classList.add('hidden');
       }
-      // The local auto-rig is opt-in: the default stage stays on the proven
-      // Canvas mannequin because the source sculpt has no original skin weights.
-      const rigOptIn = /(?:^|[?&])rig=1(?:&|$)/.test(window.location.search);
-      if (info.rigged && rigOptIn) {
-        loadRiggedSculpt(info).catch(() => {
-          state.dancer3DActive = false;
-          state.dancer3D = null;
-          $('rigStatus').classList.add('hidden');
-        });
-      }
     } catch (_) {
-      /* The atlas tile and rig are optional; the recorded-pose dancer remains available. */
+      state.referenceAtlas = null;
+      $('referenceToggle').classList.add('hidden');
     }
   }
 
@@ -968,6 +1078,9 @@
     state.frames = full.frames || summary.frames || [];
     const analysis = full.audio_analysis || {};
     state.beats = analysis.beats || [];
+    state.strongOnsets = analysis.strong_onsets_s || [];
+    state.timelineEvents = full.timeline_events || summary.timeline_events || [];
+    state.affect = full.affect || analysis.affect || summary.affect || null;
     state.talaBeats = Number(analysis.tala_beats) || 8;
     buildBeatTrack(state.talaBeats);
 
@@ -989,7 +1102,7 @@
 
     $('statBpm').textContent = fmtStat(summary.song_bpm, 1);
     $('statAffect').textContent = (affect.label || '—').toUpperCase();
-    $('statAffectBasis').textContent = `intensity ${fmtStat(affect.intensity_score, 2)} · heuristic`;
+    $('statAffectBasis').textContent = `${affect.rasa_hint ? `${affect.rasa_hint} · ` : ''}intensity ${fmtStat(affect.intensity_score, 2)} · heuristic`;
     $('statPhrases').textContent = String(summary.phrase_count ?? '—');
     $('statDuration').textContent = fmtTime(full.duration_s || summary.duration_s);
     $('statFrames').textContent = `${full.n_frames || summary.n_frames || 0} frames @ ${summary.fps || 30} fps`;
@@ -1374,6 +1487,7 @@
   loadCatalogue();
   loadJobs();
   loadDemoInfo();
+  initDancer3D();
   loadReferenceModel();
   updateProcessStack();
 })();

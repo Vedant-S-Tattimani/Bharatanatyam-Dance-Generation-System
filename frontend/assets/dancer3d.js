@@ -1,37 +1,86 @@
-/* Rigged FBX sculpt renderer, driven by recorded pose_world landmarks. */
+/* Sculpted human 3D Bharatanatyam dancer in Three.js, driven by recorded pose_world & hand landmarks. */
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+
+const TORSO_TO_METERS = 0.46;
+const UP = new THREE.Vector3(0, 1, 0);
+const Z_AXIS = new THREE.Vector3(0, 0, 1);
+const FOOT_INDICES = [27, 28, 29, 30, 31, 32];
+const HUMAN_GLB_URL = '/assets/nritya_human_dancer.glb';
+
+const REST_POS = {
+  hips: new THREE.Vector3(0.0, 0.870, 0.0),
+  spine: new THREE.Vector3(0.0, 1.000, 0.005),
+  chest: new THREE.Vector3(0.0, 1.170, 0.010),
+  neck: new THREE.Vector3(0.0, 1.335, 0.0),
+  head: new THREE.Vector3(0.0, 1.420, 0.004),
+  eye_L: new THREE.Vector3(0.029, 1.506, 0.0715),
+  eye_R: new THREE.Vector3(-0.029, 1.506, 0.0715),
+  braid: new THREE.Vector3(0.0, 1.415, -0.068),
+  shoulder_L: new THREE.Vector3(0.062, 1.315, 0.0),
+  upperArm_L: new THREE.Vector3(0.158, 1.300, 0.0),
+  forearm_L: new THREE.Vector3(0.348, 1.135, 0.005),
+  hand_L: new THREE.Vector3(0.518, 0.988, 0.010),
+  shoulder_R: new THREE.Vector3(-0.062, 1.315, 0.0),
+  upperArm_R: new THREE.Vector3(-0.158, 1.300, 0.0),
+  forearm_R: new THREE.Vector3(-0.348, 1.135, 0.005),
+  hand_R: new THREE.Vector3(-0.518, 0.988, 0.010),
+  thigh_L: new THREE.Vector3(0.095, 0.840, 0.0),
+  shin_L: new THREE.Vector3(0.095, 0.455, 0.005),
+  foot_L: new THREE.Vector3(0.095, 0.075, -0.010),
+  thigh_R: new THREE.Vector3(-0.095, 0.840, 0.0),
+  shin_R: new THREE.Vector3(-0.095, 0.455, 0.005),
+  foot_R: new THREE.Vector3(-0.095, 0.075, -0.010),
+};
+
+const FINGER_CHAINS = [
+  ['thumb', [1, 2, 3, 4]],
+  ['index', [5, 6, 7, 8]],
+  ['middle', [9, 10, 11, 12]],
+  ['ring', [13, 14, 15, 16]],
+  ['pinky', [17, 18, 19, 20]],
+];
 
 let renderer = null;
 let scene = null;
 let camera = null;
-let root = null;
-let armature = null;
-let manifest = null;
 let mount = null;
+let dancer = null;
+let glbRig = null;
+let stageFloor = null;
 let ready = false;
-const bind = new Map();
-const restDirections = new Map();
-const restHip = new THREE.Vector3();
-const tmpParentQuat = new THREE.Quaternion();
-const tmpDelta = new THREE.Quaternion();
-const tmpDesired = new THREE.Quaternion();
+let smoothedPoints = null;
+let smoothedTravelX = 0;
+let smoothedJumpY = 0;
+let smoothedGazeX = 0;
+let smoothedGazeY = 0;
+let smoothedSmile = 0.25;
+let smoothedBrowRaise = 0.1;
+let smoothedBrowFocus = 0.0;
+let smoothedBraidX = 0;
+let smoothedBraidZ = 0;
+let prevFootLY = 0;
+let prevFootRY = 0;
+let stampPulseL = 0;
+let stampPulseR = 0;
+let lastFrameTime = 0;
 
-function fromBlender(values) {
-  return new THREE.Vector3(values[0], values[2], -values[1]);
-}
+const tmpVecA = new THREE.Vector3();
+const tmpVecB = new THREE.Vector3();
+const tmpVecC = new THREE.Vector3();
+const tmpDir = new THREE.Vector3();
+const tmpRight = new THREE.Vector3();
+const tmpUp = new THREE.Vector3();
+const tmpFwd = new THREE.Vector3();
+const tmpMatA = new THREE.Matrix4();
+const tmpMatB = new THREE.Matrix4();
+const tmpQuatA = new THREE.Quaternion();
+const tmpQuatB = new THREE.Quaternion();
+const tmpWorldPos = new THREE.Vector3();
+const tmpWorldPos2 = new THREE.Vector3();
 
-// GLTFLoader removes dots from Object3D names: "upper_arm.L" -> "upper_armL".
-// Keep a few variants so older/other exporters with "_" suffixes also work.
-function nodeNameKeys(name) {
-  const value = String(name);
-  const spaced = value.replace(/\s/g, '_');
-  return [...new Set([
-    value,
-    spaced.replace(/\./g, ''),
-    spaced.replace(/\./g, '_'),
-    spaced.replace(/[\[\]:]/g, '_').replace(/\./g, ''),
-  ])];
+function clamp(v, lo, hi) {
+  return Math.max(lo, Math.min(hi, v));
 }
 
 function finiteVec(values) {
@@ -43,68 +92,573 @@ function finiteVec(values) {
   return [x, y, z];
 }
 
-function mid(a, b) {
-  return a.clone().add(b).multiplyScalar(0.5);
+function orientBasis(obj, right, up, forward) {
+  tmpMatA.makeBasis(right, up, forward);
+  obj.quaternion.setFromRotationMatrix(tmpMatA);
 }
 
-function buildTargets(pose) {
-  if (!manifest || !Array.isArray(pose) || pose.length < 33) return null;
-  const idx = manifest.joint_indices || {};
-  const raw = {};
-  for (const [name, i] of Object.entries(idx)) {
-    raw[name] = finiteVec(pose[i]);
-    if (!raw[name]) return null;
+function makeRestBasis(fromName, toName, poleHint) {
+  const a = REST_POS[fromName];
+  const b = REST_POS[toName];
+  const axis = b.clone().sub(a).normalize();
+  const side = new THREE.Vector3().crossVectors(poleHint, axis);
+  if (side.lengthSq() < 1e-6) side.set(1, 0, 0);
+  side.normalize();
+  const orthoPole = new THREE.Vector3().crossVectors(axis, side).normalize();
+  const mat = new THREE.Matrix4().makeBasis(side, axis, orthoPole);
+  return { matInv: mat.clone().transpose(), axis };
+}
+
+const REST_BASIS = {
+  upperArmL: makeRestBasis('upperArm_L', 'forearm_L', Z_AXIS),
+  forearmL: makeRestBasis('forearm_L', 'hand_L', Z_AXIS),
+  upperArmR: makeRestBasis('upperArm_R', 'forearm_R', Z_AXIS),
+  forearmR: makeRestBasis('forearm_R', 'hand_R', Z_AXIS),
+  thighL: makeRestBasis('thigh_L', 'shin_L', Z_AXIS),
+  shinL: makeRestBasis('shin_L', 'foot_L', Z_AXIS),
+  thighR: makeRestBasis('thigh_R', 'shin_R', Z_AXIS),
+  shinR: makeRestBasis('shin_R', 'foot_R', Z_AXIS),
+};
+
+function setBoneWorldQuaternion(bone, qWorld) {
+  if (!bone) return;
+  if (bone.parent) {
+    bone.parent.updateWorldMatrix(true, false);
+    bone.parent.getWorldQuaternion(tmpQuatA);
+    bone.quaternion.copy(tmpQuatA).invert().multiply(qWorld);
+  } else {
+    bone.quaternion.copy(qWorld);
   }
-  const headY = raw.nose[1];
-  const footY = (raw.left_foot[1] + raw.right_foot[1]) * 0.5;
-  const poseHeight = Math.abs(footY - headY);
-  if (poseHeight < 0.1) return null;
-  const scale = Number(manifest.model_height_m || 1.48) / poseHeight;
-  const lift = footY * scale;
-  const depth = -(Number(manifest.depth_offset_m) || 0);
-  const conv = (p) => new THREE.Vector3(p[0] * scale, -p[1] * scale + lift, -p[2] * scale + depth);
-
-  const points = {};
-  for (const [name, p] of Object.entries(raw)) points[name] = conv(p);
-  points.hip_center = mid(points.left_hip, points.right_hip);
-  points.chest = mid(points.left_shoulder, points.right_shoulder);
-  // MediaPipe nose is the closest available head proxy in the recorded poses.
-  points.head = points.nose;
-  points.neck = points.chest.clone().lerp(points.head, 0.38);
-  return points;
+  bone.updateWorldMatrix(false, false);
 }
 
-function updateFrame(frame) {
-  if (!ready || !frame || !Array.isArray(frame.pose_world)) return;
-  const points = buildTargets(frame.pose_world);
-  if (!points) return;
+function aimLimbBone(bone, restInfo, startPt, endPt, poleHint) {
+  if (!bone) return;
+  const dir = tmpDir.subVectors(endPt, startPt);
+  if (dir.lengthSq() < 1e-6) return;
+  dir.normalize();
+  let side = tmpRight.crossVectors(poleHint, dir);
+  if (side.lengthSq() < 1e-5) {
+    side.crossVectors(UP, dir);
+    if (side.lengthSq() < 1e-5) side.set(1, 0, 0);
+  }
+  side.normalize();
+  const orthoPole = tmpFwd.crossVectors(dir, side).normalize();
+  tmpMatA.makeBasis(side, dir, orthoPole);
+  tmpMatB.multiplyMatrices(tmpMatA, restInfo.matInv);
+  tmpQuatB.setFromRotationMatrix(tmpMatB);
+  setBoneWorldQuaternion(bone, tmpQuatB);
+}
 
-  armature.position.copy(points.hip_center).sub(restHip);
-  armature.updateMatrixWorld(true);
+function buildDancer() {
+  // Lightweight articulated fallback used only when WebGL/GLB is unavailable in headless unit tests.
+  const group = new THREE.Group();
+  const torsoGroup = new THREE.Group();
+  const skirtGroup = new THREE.Group();
+  const headGroup = new THREE.Group();
+  const j = () => new THREE.Object3D();
+  group.add(torsoGroup, skirtGroup, headGroup);
+  return {
+    group,
+    torsoGroup,
+    skirtGroup,
+    headGroup,
+    joints: {
+      shL: j(), shR: j(), elL: j(), elR: j(),
+      wrL: j(), wrR: j(), knL: j(), knR: j(),
+      anL: j(), anR: j(), toeL: j(), toeR: j(),
+    },
+  };
+}
 
-  for (const name of manifest.bone_names) {
-    const entry = bind.get(name);
-    const restDir = restDirections.get(name);
-    const spec = (manifest.bone_targets || {})[name];
-    if (!entry || !restDir || !spec) continue;
-    const from = points[spec.from];
-    const to = points[spec.to];
-    if (!from || !to) continue;
-    const targetDir = to.clone().sub(from);
-    if (targetDir.lengthSq() < 1e-10) continue;
-    targetDir.normalize();
+function buildStageFloor() {
+  const floorGroup = new THREE.Group();
 
-    tmpDelta.setFromUnitVectors(restDir, targetDir);
-    tmpDesired.copy(tmpDelta).multiply(entry.quat);
-    const bone = entry.bone;
-    if (bone.parent && bone.parent.isBone) {
-      bone.parent.getWorldQuaternion(tmpParentQuat);
-      bone.quaternion.copy(tmpParentQuat.invert().multiply(tmpDesired));
-    } else {
-      bone.quaternion.copy(tmpDesired);
+  const discGeo = new THREE.CircleGeometry(1.22, 64);
+  discGeo.rotateX(-Math.PI / 2);
+  const discMat = new THREE.MeshStandardMaterial({ color: 0x3b2116, roughness: 0.42, metalness: 0.12 });
+  floorGroup.add(new THREE.Mesh(discGeo, discMat));
+
+  const ringGeo = new THREE.RingGeometry(0.84, 0.865, 64);
+  ringGeo.rotateX(-Math.PI / 2);
+  const ringMat = new THREE.MeshBasicMaterial({ color: 0xebb954, transparent: true, opacity: 0.32 });
+  const ring = new THREE.Mesh(ringGeo, ringMat);
+  ring.position.y = 0.002;
+  floorGroup.add(ring);
+
+  const shadowGeo = new THREE.CircleGeometry(0.32, 32);
+  shadowGeo.rotateX(-Math.PI / 2);
+  const shadowMat = new THREE.MeshBasicMaterial({ color: 0x030408, transparent: true, opacity: 0.45 });
+  const contactShadow = new THREE.Mesh(shadowGeo, shadowMat);
+  contactShadow.position.y = 0.003;
+  floorGroup.add(contactShadow);
+
+  const pulseGeo = new THREE.RingGeometry(0.34, 0.37, 44);
+  pulseGeo.rotateX(-Math.PI / 2);
+  const pulseMat = new THREE.MeshBasicMaterial({ color: 0xe6785b, transparent: true, opacity: 0 });
+  const beatRing = new THREE.Mesh(pulseGeo, pulseMat);
+  beatRing.position.y = 0.004;
+  floorGroup.add(beatRing);
+
+  const makeFootRipple = () => {
+    const g = new THREE.RingGeometry(0.055, 0.075, 24);
+    g.rotateX(-Math.PI / 2);
+    const m = new THREE.MeshBasicMaterial({ color: 0xf4cb72, transparent: true, opacity: 0 });
+    const mesh = new THREE.Mesh(g, m);
+    mesh.position.y = 0.005;
+    floorGroup.add(mesh);
+    return { mesh, mat: m };
+  };
+
+  return {
+    floorGroup,
+    contactShadow,
+    beatRing,
+    pulseMat,
+    stampL: makeFootRipple(),
+    stampR: makeFootRipple(),
+  };
+}
+
+function extractPoints(frame) {
+  const pose = frame && frame.pose_world;
+  if (!Array.isArray(pose) || pose.length < 33) return null;
+
+  const raw = [];
+  for (let i = 0; i < 33; i++) {
+    const v = finiteVec(pose[i]);
+    if (!v) return null;
+    raw.push(v);
+  }
+
+  let footMaxY = -Infinity;
+  for (const idx of FOOT_INDICES) {
+    if (raw[idx][1] > footMaxY) footMaxY = raw[idx][1];
+  }
+  if (!Number.isFinite(footMaxY)) return null;
+
+  const travelX = clamp(Number(frame.travel_x) || 0, -1.5, 1.5);
+  const jumpY = clamp(Number(frame.jump_y) || 0, -0.05, 0.9);
+  const alpha = smoothedPoints ? 0.88 : 1.0;
+
+  smoothedTravelX += (travelX - smoothedTravelX) * alpha;
+  smoothedJumpY += (jumpY - smoothedJumpY) * alpha;
+
+  const lift = (footMaxY + smoothedJumpY) * TORSO_TO_METERS;
+  const shiftX = smoothedTravelX * TORSO_TO_METERS;
+
+  if (!smoothedPoints) {
+    smoothedPoints = raw.map(() => new THREE.Vector3());
+  }
+  for (let i = 0; i < 33; i++) {
+    const p = raw[i];
+    const tx = p[0] * TORSO_TO_METERS + shiftX;
+    const ty = Math.max(0.018, -p[1] * TORSO_TO_METERS + lift);
+    const tz = clamp(-p[2], -1.6, 1.6) * TORSO_TO_METERS;
+    smoothedPoints[i].lerp(tmpVecA.set(tx, ty, tz), alpha);
+  }
+
+  const pts = smoothedPoints;
+  const hipCenter = pts[23].clone().add(pts[24]).multiplyScalar(0.5);
+  const chest = pts[11].clone().add(pts[12]).multiplyScalar(0.5);
+  const kneeCenter = pts[25].clone().add(pts[26]).multiplyScalar(0.5);
+  const neckTop = chest.clone().lerp(pts[0], 0.56);
+
+  return { pts, hipCenter, chest, kneeCenter, neckTop, shiftX, jumpY: smoothedJumpY };
+}
+
+function updateHandRigBones(bones, sideTag, wristPos, indexPos, pinkyPos, relLandmarks) {
+  const handBone = bones[`hand_${sideTag}`];
+  const forearmBone = bones[`forearm_${sideTag}`];
+  if (!handBone || !forearmBone) return;
+
+  const restHandDir = REST_BASIS[`forearm${sideTag}`].axis;
+
+  if (Array.isArray(relLandmarks) && relLandmarks.length >= 21) {
+    const worldPts = relLandmarks.map((p) => new THREE.Vector3(
+      (Number(p[0]) || 0) * TORSO_TO_METERS,
+      -(Number(p[1]) || 0) * TORSO_TO_METERS,
+      -clamp(Number(p[2]) || 0, -0.5, 0.5) * TORSO_TO_METERS
+    ));
+    const palmFwd = worldPts[9].clone().sub(worldPts[0]);
+    const palmLat = sideTag === 'L'
+      ? worldPts[5].clone().sub(worldPts[17])
+      : worldPts[17].clone().sub(worldPts[5]);
+    if (palmFwd.lengthSq() > 1e-6 && palmLat.lengthSq() > 1e-6) {
+      palmFwd.normalize();
+      const palmNorm = new THREE.Vector3().crossVectors(palmFwd, palmLat).normalize();
+      const orthoLat = new THREE.Vector3().crossVectors(palmNorm, palmFwd).normalize();
+
+      // Rest hand frame in A-pose (strictly right-handed det=+1 on BOTH L & R)
+      const rFwd = restHandDir.clone();
+      const rNorm = Z_AXIS.clone();
+      const rLat = new THREE.Vector3().crossVectors(rNorm, rFwd).normalize();
+
+      const tgtMat = new THREE.Matrix4().makeBasis(palmFwd, orthoLat, palmNorm);
+      const restMat = new THREE.Matrix4().makeBasis(rFwd, rLat, rNorm);
+      tmpMatB.multiplyMatrices(tgtMat, restMat.transpose());
+      setBoneWorldQuaternion(handBone, tmpQuatB.setFromRotationMatrix(tmpMatB));
     }
-    bone.updateMatrixWorld(true);
+
+    // Drive all 15 genuine finger bones from recorded 21-point landmarks
+    for (const [fname, chain] of FINGER_CHAINS) {
+      for (let seg = 0; seg < 3; seg++) {
+        const bone = bones[`${fname}${seg + 1}_${sideTag}`];
+        if (!bone) continue;
+        const a = worldPts[chain[seg]];
+        const b = worldPts[chain[seg + 1]];
+        const dir = tmpDir.subVectors(b, a);
+        if (dir.lengthSq() < 1e-7) continue;
+        dir.normalize();
+        const childBone = seg < 2 ? bones[`${fname}${seg + 2}_${sideTag}`] : null;
+        let restSegDir;
+        if (childBone) {
+          restSegDir = childBone.position.clone().normalize();
+        } else {
+          restSegDir = bone.position.clone().normalize();
+        }
+        bone.parent.updateWorldMatrix(true, false);
+        bone.parent.getWorldQuaternion(tmpQuatA);
+        const worldRestDir = restSegDir.clone().applyQuaternion(tmpQuatA);
+        tmpQuatB.setFromUnitVectors(worldRestDir, dir).multiply(tmpQuatA);
+        setBoneWorldQuaternion(bone, tmpQuatB);
+      }
+    }
+  } else {
+    // Undetected hands remain in clean relaxed rest pose (never synthesize mudras)
+    if (indexPos) {
+      const palmDir = indexPos.clone().sub(wristPos);
+      if (palmDir.lengthSq() > 1e-5) {
+        palmDir.normalize();
+        let palmNorm = Z_AXIS.clone();
+        if (pinkyPos) {
+          const pinkyDir = pinkyPos.clone().sub(wristPos).normalize();
+          const crossN = new THREE.Vector3().crossVectors(palmDir, pinkyDir);
+          if (crossN.lengthSq() > 1e-4) palmNorm = crossN.normalize();
+          if (sideTag === 'R') palmNorm.negate();
+        }
+        const sideAxis = new THREE.Vector3().crossVectors(palmNorm, palmDir).normalize();
+        const orthoNorm = new THREE.Vector3().crossVectors(palmDir, sideAxis).normalize();
+        const tgtMat = new THREE.Matrix4().makeBasis(palmDir, sideAxis, orthoNorm);
+        const rFwd = restHandDir.clone();
+        const rLat = new THREE.Vector3().crossVectors(Z_AXIS, rFwd).normalize();
+        const restMat = new THREE.Matrix4().makeBasis(rFwd, rLat, Z_AXIS);
+        tmpMatB.multiplyMatrices(tgtMat, restMat.transpose());
+        setBoneWorldQuaternion(handBone, tmpQuatB.setFromRotationMatrix(tmpMatB));
+      }
+    } else {
+      handBone.quaternion.identity();
+    }
+    for (const [fname] of FINGER_CHAINS) {
+      for (let seg = 1; seg <= 3; seg++) {
+        const b = bones[`${fname}${seg}_${sideTag}`];
+        if (b) b.quaternion.identity();
+      }
+    }
   }
+}
+
+function updateFaceAndDrishti(rig, pts, headRight, headUp, headFwd, opts, faceExpr) {
+  const clockS = Number(opts.clockS) || Number(opts.idlePhase) || 0;
+  const beatPulse = clamp(Number(opts.beatPulse) || 0, 0, 1);
+  const onsetPulse = clamp(Number(opts.onsetPulse) || 0, 0, 1);
+  const beatEnergy = clamp(Number(opts.beatEnergy) || 0.35, 0, 1);
+  const affectLabel = String(opts.affectLabel || 'flowing').toLowerCase();
+  const isSam = Boolean(opts.isSam);
+  const hasFace = Array.isArray(faceExpr) && faceExpr.length >= 7;
+
+  // Drishti: subtle poised eyeball tracking (keeps dark irises warmly centered in eyelids)
+  const handFocus = pts[15].y >= pts[16].y ? pts[15] : pts[16];
+  const relHand = tmpVecC.subVectors(handFocus, pts[0]);
+  const handGazeX = clamp(relHand.dot(headRight) * 0.14, -0.07, 0.07);
+  const handGazeY = clamp(relHand.dot(headUp) * 0.04, -0.025, 0.025);
+  const targetGazeX = hasFace ? clamp(handGazeX * 0.65 + Number(faceExpr[5]) * 0.05, -0.08, 0.08) : handGazeX;
+  const targetGazeY = hasFace ? clamp(handGazeY * 0.65 + Number(faceExpr[6]) * 0.02, -0.025, 0.025) : handGazeY;
+  smoothedGazeX += (targetGazeX - smoothedGazeX) * 0.22;
+  smoothedGazeY += (targetGazeY - smoothedGazeY) * 0.22;
+
+  // Counter-pitch eyes gently so irises stay framed cleanly inside eyelids when head tilts back
+  const eyePitchOffset = Math.max(0, headFwd.y) * 0.72;
+  for (const side of ['L', 'R']) {
+    const eb = rig.bones[`eye_${side}`];
+    if (eb) {
+      // Positive X pitch tilts +Z pupil downward toward camera; positive Y yaw looks left (+X)
+      eb.rotation.set(-smoothedGazeY + eyePitchOffset, smoothedGazeX, 0);
+    }
+  }
+
+  // Natural blink driven by extracted face data when blinking, else gentle periodic 3.6s cadence
+  const blinkCycle = (clockS * 0.28) % 1;
+  const synthBlink = blinkCycle > 0.95 ? Math.sin(((blinkCycle - 0.95) / 0.05) * Math.PI) : 0;
+  const blink = hasFace ? Math.max(clamp(Number(faceExpr[3]) || 0, 0, 1), synthBlink * 0.85) : synthBlink;
+
+  // Abhinaya blendshapes: blend recorded human FaceLandmarker expression with music Rasa cues
+  let musicSmile = 0.42;
+  let musicRaise = 0.16;
+  let musicFocus = 0.0;
+  if (affectLabel === 'calm') {
+    musicSmile = 0.34;
+    musicRaise = 0.10;
+  } else if (affectLabel === 'flowing') {
+    musicSmile = 0.56 + beatEnergy * 0.20;
+    musicRaise = 0.24 + beatPulse * 0.20;
+  } else if (affectLabel === 'bright') {
+    musicSmile = 0.78 + Math.max(beatPulse, onsetPulse) * 0.20;
+    musicRaise = 0.44 + beatPulse * 0.34;
+  } else if (affectLabel === 'driving') {
+    musicSmile = 0.28 + (isSam ? 0.16 : 0);
+    musicRaise = beatPulse * 0.20;
+    musicFocus = 0.48 + onsetPulse * 0.32;
+  }
+
+  const targetSmile = hasFace ? clamp(Number(faceExpr[0]) * 0.65 + musicSmile * 0.35, 0, 1) : musicSmile;
+  const targetRaise = hasFace ? clamp(Number(faceExpr[1]) * 0.65 + musicRaise * 0.35, 0, 1) : musicRaise;
+  const targetFocus = hasFace ? clamp(Number(faceExpr[2]) * 0.60 + musicFocus * 0.40, 0, 1) : musicFocus;
+  const targetMouth = hasFace
+    ? clamp(Number(faceExpr[4]) * 0.75 + (isSam && beatPulse > 0.72 ? 0.18 : 0.02), 0, 0.75)
+    : clamp((isSam && beatPulse > 0.70 ? 0.28 : 0.04) + onsetPulse * 0.10, 0, 0.60);
+
+  smoothedSmile += (targetSmile - smoothedSmile) * 0.20;
+  smoothedBrowRaise += (targetRaise - smoothedBrowRaise) * 0.22;
+  smoothedBrowFocus += (targetFocus - smoothedBrowFocus) * 0.20;
+
+  if (rig.faceMesh && rig.faceMesh.morphTargetInfluences) {
+    const inf = rig.faceMesh.morphTargetInfluences;
+    inf[0] = clamp(smoothedSmile, 0, 1);
+    inf[1] = clamp(smoothedBrowRaise, 0, 1);
+    inf[2] = clamp(smoothedBrowFocus, 0, 1);
+    inf[3] = clamp(blink, 0, 1);
+    inf[4] = targetMouth;
+  }
+}
+
+function updateGlbSkeleton(rig, extracted, frame, opts) {
+  const { pts, hipCenter, chest, jumpY } = extracted;
+  const idlePhase = Number(opts.idlePhase) || 0;
+  const beatPulse = clamp(Number(opts.beatPulse) || 0, 0, 1);
+  const isSam = Boolean(opts.isSam);
+  const breathe = idlePhase ? Math.sin(idlePhase * 1.4) * 0.005 : 0;
+
+  const bones = rig.bones;
+  const hipsBone = bones.hips;
+  if (!hipsBone) return;
+
+  // 1. Torso & Pelvis orientation
+  const hipRight = pts[23].clone().sub(pts[24]).normalize();
+  const spineUp = chest.clone().sub(hipCenter).normalize();
+  const torsoRightRaw = pts[11].clone().sub(pts[12]).normalize();
+  const torsoFwd = new THREE.Vector3().crossVectors(torsoRightRaw, spineUp).normalize();
+  const pelvisFwd = new THREE.Vector3().crossVectors(hipRight, spineUp).normalize();
+  const pelvisRight = new THREE.Vector3().crossVectors(spineUp, pelvisFwd).normalize();
+  const torsoRight = new THREE.Vector3().crossVectors(spineUp, torsoFwd).normalize();
+
+  hipsBone.position.set(hipCenter.x, hipCenter.y + breathe, hipCenter.z);
+  tmpMatA.makeBasis(pelvisRight, spineUp, pelvisFwd);
+  hipsBone.quaternion.setFromRotationMatrix(tmpMatA);
+  hipsBone.updateWorldMatrix(false, true);
+
+  // Subtle spine -> chest alignment
+  if (bones.spine && bones.chest) {
+    tmpMatA.makeBasis(torsoRight, spineUp, torsoFwd);
+    tmpQuatB.setFromRotationMatrix(tmpMatA);
+    setBoneWorldQuaternion(bones.chest, tmpQuatB);
+  }
+
+  // 2. Neck & Head (Griva Bheda + subtle Sundari glide; use eye midpoint so face stays level & poised)
+  const earCenter = pts[7].clone().add(pts[8]).multiplyScalar(0.5);
+  const eyeCenter = pts[2].clone().add(pts[5]).multiplyScalar(0.5);
+  const rawHeadFwd = eyeCenter.clone().sub(earCenter);
+  const headFwd = rawHeadFwd.lengthSq() > 1e-4
+    ? rawHeadFwd.normalize().lerp(torsoFwd, 0.38).normalize()
+    : torsoFwd.clone();
+  headFwd.y = clamp(headFwd.y, -0.06, 0.08);
+  headFwd.normalize();
+  const rawEarR = pts[7].clone().sub(pts[8]);
+  const headRight = rawEarR.lengthSq() > 1e-4
+    ? rawEarR.normalize().lerp(torsoRight, 0.25).normalize()
+    : torsoRight.clone();
+  const headUp = new THREE.Vector3().crossVectors(headFwd, headRight).normalize();
+  const headRightOrtho = new THREE.Vector3().crossVectors(headUp, headFwd).normalize();
+
+  if (bones.neck) {
+    const neckDir = earCenter.clone().sub(chest).normalize();
+    const neckFwd = headFwd.clone().lerp(torsoFwd, 0.5).normalize();
+    const neckRight = new THREE.Vector3().crossVectors(neckDir, neckFwd).normalize();
+    const neckOrthoFwd = new THREE.Vector3().crossVectors(neckRight, neckDir).normalize();
+    tmpMatA.makeBasis(neckRight, neckDir, neckOrthoFwd);
+    setBoneWorldQuaternion(bones.neck, tmpQuatB.setFromRotationMatrix(tmpMatA));
+  }
+  if (bones.head) {
+    const sundariRoll = beatPulse * (isSam ? 0.08 : 0.035) * Math.sin((opts.clockS || 0) * 3.1);
+    tmpMatA.makeBasis(headRightOrtho, headUp, headFwd);
+    tmpQuatB.setFromRotationMatrix(tmpMatA);
+    tmpQuatA.setFromAxisAngle(headFwd, sundariRoll);
+    tmpQuatB.premultiply(tmpQuatA);
+    setBoneWorldQuaternion(bones.head, tmpQuatB);
+  }
+
+  // 3. Facial expressions + Drishti eye tracking + Jadai braid follow
+  updateFaceAndDrishti(rig, pts, headRightOrtho, headUp, headFwd, opts, frame.face_expr);
+
+  if (bones.braid) {
+    const targetBraidX = clamp(smoothedTravelX * 0.40, -0.22, 0.22);
+    const targetBraidZ = clamp(0.10 + beatPulse * 0.08, 0.04, 0.26);
+    smoothedBraidX += (targetBraidX - smoothedBraidX) * 0.16;
+    smoothedBraidZ += (targetBraidZ - smoothedBraidZ) * 0.16;
+    bones.braid.rotation.set(smoothedBraidZ, 0, smoothedBraidX);
+  }
+
+  // 4. Arms (with elbow-plane pole-vector twist stabilization!)
+  for (const [sideTag, sIdx, eIdx, wIdx, idxPt, pkPt, relKey] of [
+    ['L', 11, 13, 15, 19, 17, 'left_hand_rel'],
+    ['R', 12, 14, 16, 20, 18, 'right_hand_rel'],
+  ]) {
+    const uVec = pts[eIdx].clone().sub(pts[sIdx]);
+    const fVec = pts[wIdx].clone().sub(pts[eIdx]);
+    let armPole = new THREE.Vector3().crossVectors(fVec, uVec);
+    if (sideTag === 'R') armPole.negate();
+    if (armPole.lengthSq() < 1e-4) armPole.copy(torsoFwd);
+    else armPole.lerp(torsoFwd, 0.35).normalize();
+
+    aimLimbBone(bones[`upperArm_${sideTag}`], REST_BASIS[`upperArm${sideTag}`], pts[sIdx], pts[eIdx], armPole);
+    aimLimbBone(bones[`forearm_${sideTag}`], REST_BASIS[`forearm${sideTag}`], pts[eIdx], pts[wIdx], armPole);
+    updateHandRigBones(bones, sideTag, pts[wIdx], pts[idxPt], pts[pkPt], frame[relKey]);
+  }
+
+  // 5. Legs (with knee-pole stabilization for authentic Bharatanatyam Aramandi turnout!)
+  for (const [sideTag, hIdx, kIdx, aIdx, fIdx] of [
+    ['L', 23, 25, 27, 31],
+    ['R', 24, 26, 28, 32],
+  ]) {
+    const thighVec = pts[kIdx].clone().sub(pts[hIdx]);
+    const shinVec = pts[aIdx].clone().sub(pts[kIdx]);
+    // Knee pole points out in the knee-turnout direction blended with pelvisFwd
+    let kneePole = new THREE.Vector3(pts[kIdx].x - pts[hIdx].x, 0, Math.max(0.18, pts[kIdx].z - pts[hIdx].z));
+    if (kneePole.lengthSq() < 1e-4) kneePole.copy(pelvisFwd);
+    else kneePole.normalize();
+
+    aimLimbBone(bones[`thigh_${sideTag}`], REST_BASIS[`thigh${sideTag}`], pts[hIdx], pts[kIdx], kneePole);
+    aimLimbBone(bones[`shin_${sideTag}`], REST_BASIS[`shin${sideTag}`], pts[kIdx], pts[aIdx], kneePole);
+
+    const footBone = bones[`foot_${sideTag}`];
+    if (footBone) {
+      const footDir = pts[fIdx].clone().sub(pts[aIdx]);
+      if (footDir.lengthSq() > 1e-5) {
+        footDir.normalize();
+        const fSide = new THREE.Vector3().crossVectors(UP, footDir);
+        if (fSide.lengthSq() < 1e-5) fSide.copy(pelvisRight);
+        else fSide.normalize();
+        const fUp = new THREE.Vector3().crossVectors(footDir, fSide).normalize();
+        tmpMatA.makeBasis(fSide, fUp, footDir);
+        setBoneWorldQuaternion(footBone, tmpQuatB.setFromRotationMatrix(tmpMatA));
+      }
+    }
+    void thighVec;
+    void shinVec;
+  }
+
+  // 6. Ground lowest foot cleanly onto stage floor + jumpY so dancer never floats or sinks
+  hipsBone.updateWorldMatrix(true, true);
+  let minAnkleY = Infinity;
+  let ankleLX = hipCenter.x;
+  let ankleLZ = hipCenter.z;
+  let ankleRX = hipCenter.x;
+  let ankleRZ = hipCenter.z;
+  if (bones.foot_L) {
+    bones.foot_L.getWorldPosition(tmpWorldPos);
+    minAnkleY = Math.min(minAnkleY, tmpWorldPos.y);
+    ankleLX = tmpWorldPos.x;
+    ankleLZ = tmpWorldPos.z;
+  }
+  if (bones.foot_R) {
+    bones.foot_R.getWorldPosition(tmpWorldPos2);
+    minAnkleY = Math.min(minAnkleY, tmpWorldPos2.y);
+    ankleRX = tmpWorldPos2.x;
+    ankleRZ = tmpWorldPos2.z;
+  }
+  if (Number.isFinite(minAnkleY)) {
+    const desiredAnkleFloor = 0.068 + clamp(jumpY, 0, 0.8) * TORSO_TO_METERS;
+    hipsBone.position.y += desiredAnkleFloor - minAnkleY;
+    hipsBone.updateWorldMatrix(true, true);
+  }
+
+  // Keep lightweight proxy joints updated for snapshot()
+  if (dancer && dancer.joints) {
+    const syncProxy = (proxy, boneName) => {
+      if (bones[boneName]) {
+        bones[boneName].getWorldPosition(proxy.position);
+      }
+    };
+    hipsBone.getWorldPosition(dancer.torsoGroup.position);
+    hipsBone.getWorldPosition(dancer.skirtGroup.position);
+    syncProxy(dancer.headGroup, 'head');
+    syncProxy(dancer.joints.wrL, 'hand_L');
+    syncProxy(dancer.joints.wrR, 'hand_R');
+    syncProxy(dancer.joints.anL, 'foot_L');
+    syncProxy(dancer.joints.anR, 'foot_R');
+  }
+
+  return { ankleLX, ankleLZ, ankleRX, ankleRZ };
+}
+
+function updateFrame(frame, opts = {}) {
+  if (!ready || !dancer) return;
+  const extracted = extractPoints(frame);
+  if (!extracted) return;
+
+  const { pts, hipCenter, kneeCenter } = extracted;
+  const beatPulse = clamp(Number(opts.beatPulse) || 0, 0, 1);
+  const onsetPulse = clamp(Number(opts.onsetPulse) || 0, 0, 1);
+  const isSam = Boolean(opts.isSam);
+  const frameT = Number(frame.t) || 0;
+  const dt = Math.max(0.001, Math.min(0.1, Math.abs(frameT - lastFrameTime) || 0.033));
+  lastFrameTime = frameT;
+
+  let anklePos = { ankleLX: pts[31].x, ankleLZ: pts[31].z, ankleRX: pts[32].x, ankleRZ: pts[32].z };
+  if (glbRig) {
+    anklePos = updateGlbSkeleton(glbRig, extracted, frame, opts);
+  } else {
+    // Fallback coordinate snapshot update when running in headless Node without GLB fetch
+    dancer.torsoGroup.position.copy(hipCenter).lerp(extracted.chest, 0.5);
+    dancer.skirtGroup.position.copy(hipCenter).lerp(kneeCenter, 0.15);
+    dancer.headGroup.position.copy(pts[0]);
+    dancer.joints.wrL.position.copy(pts[15]);
+    dancer.joints.wrR.position.copy(pts[16]);
+    dancer.joints.anL.position.copy(pts[27]);
+    dancer.joints.anR.position.copy(pts[28]);
+  }
+
+  // Foot-strike & Tala beat pulse ripples on the stage floor
+  const flY = Number(frame.foot_l_y) || 0;
+  const frY = Number(frame.foot_r_y) || 0;
+  if (prevFootLY > 0.10 && flY <= 0.075) stampPulseL = 1.0;
+  if (prevFootRY > 0.10 && frY <= 0.075) stampPulseR = 1.0;
+  prevFootLY = flY;
+  prevFootRY = frY;
+  stampPulseL = Math.max(0, stampPulseL - dt * 3.0);
+  stampPulseR = Math.max(0, stampPulseR - dt * 3.0);
+
+  if (stageFloor) {
+    const activePulse = Math.max(beatPulse, onsetPulse * 0.7);
+    stageFloor.contactShadow.position.x = hipCenter.x;
+    stageFloor.contactShadow.position.z = hipCenter.z;
+    stageFloor.beatRing.position.x = hipCenter.x;
+    stageFloor.beatRing.position.z = hipCenter.z;
+    const pulseScale = 1 + (1 - activePulse) * (isSam ? 1.15 : 0.78);
+    stageFloor.beatRing.scale.set(pulseScale, 1, pulseScale);
+    stageFloor.pulseMat.opacity = activePulse * (isSam ? 0.75 : 0.45);
+
+    const updateRipple = (ripple, ax, az, pulse) => {
+      ripple.mesh.position.x = ax;
+      ripple.mesh.position.z = az;
+      const s = 1 + (1 - pulse) * 1.45;
+      ripple.mesh.scale.set(s, 1, s);
+      ripple.mat.opacity = pulse * 0.68;
+    };
+    updateRipple(stageFloor.stampL, anklePos.ankleLX, anklePos.ankleLZ, stampPulseL);
+    updateRipple(stageFloor.stampR, anklePos.ankleRX, anklePos.ankleRZ, stampPulseR);
+  }
+
   renderer.render(scene, camera);
 }
 
@@ -115,100 +669,129 @@ function resize(width, height) {
   renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
   renderer.setSize(w, h, false);
   camera.aspect = w / h;
-  camera.position.z = 2.35 + Math.max(0, 1.05 - camera.aspect) * 0.75;
-  camera.lookAt(0, 0.78, 0);
+  camera.position.set(0, 0.96, 3.05 + Math.max(0, 1.08 - camera.aspect) * 0.85);
+  camera.lookAt(0, 0.79, 0);
   camera.updateProjectionMatrix();
   if (ready) renderer.render(scene, camera);
 }
 
-async function load(options) {
-  const { mount: mountEl, url, manifest: loadedManifest } = options || {};
-  if (!mountEl || !url || !loadedManifest) throw new Error('Missing rig load options');
-  if (!window.WebGLRenderingContext) throw new Error('WebGL is not available');
-  mount = mountEl;
-  manifest = loadedManifest;
+async function loadHumanGlb() {
+  const loader = new GLTFLoader();
+  const gltf = await loader.loadAsync(HUMAN_GLB_URL);
+  const root = gltf.scene;
+  const bones = {};
+  let faceMesh = null;
+  root.traverse((obj) => {
+    if (obj.isBone) bones[obj.name] = obj;
+    if (obj.isMesh) {
+      obj.frustumCulled = false;
+      if (obj.morphTargetInfluences && obj.morphTargetInfluences.length > 0) {
+        faceMesh = obj;
+      }
+      const m = obj.material;
+      if (m && m.isMeshStandardMaterial) {
+        const pm = new THREE.MeshPhysicalMaterial({
+          name: m.name,
+          color: m.color ? m.color.clone() : new THREE.Color(0xffffff),
+          map: m.map || null,
+          normalMap: m.normalMap || null,
+          normalScale: m.normalScale ? m.normalScale.clone() : new THREE.Vector2(1, 1),
+          emissive: m.emissive ? m.emissive.clone() : new THREE.Color(0x000000),
+          roughness: m.roughness,
+          metalness: m.metalness,
+          side: m.side,
+        });
+        if (m.name === 'CrimsonSilk') {
+          pm.sheen = 0.78;
+          pm.sheenRoughness = 0.42;
+          pm.sheenColor = new THREE.Color(0xff9aa8);
+        } else if (m.name === 'SkinFace' || m.name === 'SkinBody') {
+          pm.sheen = 0.24;
+          pm.sheenRoughness = 0.68;
+          pm.sheenColor = new THREE.Color(0xffcfb4);
+          pm.clearcoat = 0.05;
+          pm.clearcoatRoughness = 0.65;
+        } else if (m.name === 'Eye') {
+          pm.clearcoat = 0.92;
+          pm.clearcoatRoughness = 0.06;
+        }
+        obj.material = pm;
+      }
+    }
+  });
+  return { root, bones, faceMesh };
+}
 
+async function load(options) {
+  const { mount: mountEl } = options || {};
+  if (!mountEl) throw new Error('Missing 3D stage mount');
+  if (!window.WebGLRenderingContext) throw new Error('WebGL is not available');
+  dispose();
+
+  mount = mountEl;
   renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false, powerPreference: 'high-performance' });
-  renderer.setClearColor(0x0c101d, 1);
+  renderer.setClearColor(0x160c0f, 1);
   renderer.outputColorSpace = THREE.SRGBColorSpace;
+  renderer.toneMapping = THREE.ACESFilmicToneMapping;
+  renderer.toneMappingExposure = 1.10;
   mount.appendChild(renderer.domElement);
 
   scene = new THREE.Scene();
-  camera = new THREE.PerspectiveCamera(35, 1, 0.01, 50);
-  camera.position.set(0, 0.86, 2.35);
-  camera.lookAt(0, 0.78, 0);
+  scene.fog = new THREE.Fog(0x160c0f, 4.2, 8.5);
 
-  scene.add(new THREE.HemisphereLight(0xfff0d0, 0x1b1230, 2.2));
-  const key = new THREE.DirectionalLight(0xffd7a0, 2.4);
-  key.position.set(1.6, 2.4, 2.2);
+  camera = new THREE.PerspectiveCamera(34, 1, 0.05, 30);
+  camera.position.set(0, 0.96, 3.05);
+  camera.lookAt(0, 0.79, 0);
+
+  // Warm theatrical Arangetram stage lighting + eye-level beauty fill matching Srija Ramakrishna video
+  scene.add(new THREE.HemisphereLight(0xfff2e0, 0x381718, 1.70));
+  const key = new THREE.DirectionalLight(0xffe6ca, 2.20);
+  key.position.set(1.3, 2.3, 3.0);
   scene.add(key);
-  const fill = new THREE.DirectionalLight(0x7fd7c0, 1.1);
-  fill.position.set(-1.7, 1.4, 1.2);
+  const beautyFill = new THREE.DirectionalLight(0xffe8d6, 1.40);
+  beautyFill.position.set(0.0, 1.48, 2.5);
+  scene.add(beautyFill);
+  const fill = new THREE.DirectionalLight(0xf6cfb4, 0.90);
+  fill.position.set(-1.3, 1.4, 2.3);
   scene.add(fill);
+  const rim = new THREE.DirectionalLight(0xf4be58, 1.25);
+  rim.position.set(-1.6, 2.0, -1.7);
+  scene.add(rim);
 
-  const gltf = await new GLTFLoader().loadAsync(url);
-  root = gltf.scene;
-  scene.add(root);
-  root.updateMatrixWorld(true);
+  stageFloor = buildStageFloor();
+  scene.add(stageFloor.floorGroup);
 
-  const bonesByName = new Map();
-  root.traverse((obj) => {
-    if (!obj.isBone) return;
-    for (const key of nodeNameKeys(obj.name)) bonesByName.set(key, obj);
-  });
-  armature = bonesByName.get('root') || null;
-  if (!armature || !armature.isBone) {
-    for (const obj of bonesByName.values()) {
-      if (obj.isBone) { armature = obj; break; }
+  dancer = buildDancer();
+  scene.add(dancer.group);
+
+  try {
+    glbRig = await loadHumanGlb();
+    scene.add(glbRig.root);
+  } catch (err) {
+    glbRig = null;
+    if (typeof window.fetch === 'function') {
+      throw err;
     }
   }
-  if (!armature) throw new Error('Rig armature was not found in GLB');
-
-  for (const name of manifest.bone_names || []) {
-    const bone = nodeNameKeys(name).map((key) => bonesByName.get(key)).find(Boolean);
-    if (!bone || !bone.isBone) continue;
-    bind.set(name, {
-      bone,
-      quat: bone.getWorldQuaternion(new THREE.Quaternion()).clone(),
-    });
-    const rest = manifest.rest_direction && manifest.rest_direction[name];
-    if (Array.isArray(rest)) restDirections.set(name, fromBlender(rest).normalize());
-  }
-  if (!bind.size || restDirections.size < 10) {
-    const missing = (manifest.bone_names || []).filter((name) => !bind.has(name));
-    throw new Error(
-      `Rig manifest does not match GLB bones (bound=${bind.size}, rest=${restDirections.size}, missing=${missing.join(',') || 'none'})`
-    );
-  }
-  const hip = manifest.rest_positions && manifest.rest_positions.hips;
-  if (!hip || !Array.isArray(hip.head)) throw new Error('Rig manifest is missing rest hips');
-  restHip.copy(fromBlender(hip.head));
 
   ready = true;
   mount.classList.add('is-active');
   renderer.render(scene, camera);
-  return { boneCount: bind.size };
+  return { articulated: true, humanMesh: Boolean(glbRig) };
 }
 
-function snapshot(names) {
-  if (!ready || !armature) return null;
-  const requested = Array.isArray(names) && names.length ? names : (manifest?.bone_names || []);
-  const bones = {};
-  for (const name of requested) {
-    const entry = bind.get(name);
-    if (!entry) continue;
-    const q = entry.bone.quaternion;
-    bones[name] = [q.x, q.y, q.z, q.w].map((v) => Number(v.toFixed(6)));
-  }
+function snapshot() {
+  if (!ready || !dancer) return null;
+  const pos = (obj) => [obj.position.x, obj.position.y, obj.position.z].map((v) => Number(v.toFixed(4)));
   return {
     ready,
-    boneCount: bind.size,
-    armature: {
-      x: Number(armature.position.x.toFixed(6)),
-      y: Number(armature.position.y.toFixed(6)),
-      z: Number(armature.position.z.toFixed(6)),
-    },
-    bones,
+    torso: pos(dancer.torsoGroup),
+    skirt: pos(dancer.skirtGroup),
+    head: pos(dancer.headGroup),
+    leftWrist: pos(dancer.joints.wrL),
+    rightWrist: pos(dancer.joints.wrR),
+    leftAnkle: pos(dancer.joints.anL),
+    rightAnkle: pos(dancer.joints.anR),
   };
 }
 
@@ -218,8 +801,22 @@ function setVisible(active) {
 
 function dispose() {
   ready = false;
-  bind.clear();
-  restDirections.clear();
+  glbRig = null;
+  smoothedPoints = null;
+  smoothedTravelX = 0;
+  smoothedJumpY = 0;
+  smoothedGazeX = 0;
+  smoothedGazeY = 0;
+  smoothedSmile = 0.25;
+  smoothedBrowRaise = 0.1;
+  smoothedBrowFocus = 0.0;
+  smoothedBraidX = 0;
+  smoothedBraidZ = 0;
+  prevFootLY = 0;
+  prevFootRY = 0;
+  stampPulseL = 0;
+  stampPulseR = 0;
+  lastFrameTime = 0;
   if (mount) {
     mount.classList.remove('is-active');
     mount.innerHTML = '';
@@ -231,9 +828,8 @@ function dispose() {
   renderer = null;
   scene = null;
   camera = null;
-  root = null;
-  armature = null;
-  manifest = null;
+  dancer = null;
+  stageFloor = null;
   mount = null;
 }
 
