@@ -335,3 +335,41 @@ def test_model_info_endpoint_without_local_artifacts(tmp_path: Path):
     health = client.get("/api/health").json()["reference_model"]
     assert health["available"] is True
     assert health["rigged"] is True
+
+
+def test_planner_aligns_native_multi_tala_cycles_and_cadences(tmp_path: Path):
+    proj = _make_synthetic_project(tmp_path)
+    cat = build_catalogue(proj, target_phrase_beats=8, workers=1, out_path=proj / "data" / "catalogue" / "catalogue.json")
+
+    # 6-beat Rupaka tala: phrases must align natively to every 6-beat Sam boundary (0, 6, 12)
+    rupaka_beats = [
+        {
+            "index": i,
+            "time_s": round(i * 0.5, 4),
+            "tala_pos": (i % 6) + 1,
+            "is_sam": (i % 6 == 0),
+            "is_cadence_end": (i == 12),
+            "local_bpm": 120.0,
+            "energy": 0.9 if i == 12 else 0.5,
+        }
+        for i in range(13)
+    ]
+    analysis_6 = {
+        "tala": "Rupaka",
+        "tala_beats": 6,
+        "bpm_median": 120.0,
+        "duration_s": 6.0,
+        "separation_backend": "hpss_fallback",
+        "nadai": {"gati": "tisra", "subdivision": 3, "confidence": 0.8},
+        "energy_curve": [0.5] * 32,
+        "affect": {"label": "flowing", "intensity_score": 0.5},
+        "beats": rupaka_beats,
+    }
+    plan = plan_choreography(analysis_6, cat, proj, fps=30.0)
+    assert plan["tala_beats"] == 6
+    assert plan["nadai"]["gati"] == "tisra"
+    assert plan["sam_aligned_phrases"] >= 2
+    assert plan["cadence_hits"] >= 1
+    starts = [ev["song_beat_index"] for ev in plan["timeline_events"] if ev["is_phrase_start"]]
+    assert starts == [0, 6]
+

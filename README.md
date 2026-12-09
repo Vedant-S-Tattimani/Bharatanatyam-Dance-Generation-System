@@ -22,7 +22,7 @@ The dancer is assembled from retrieved and time-warped recorded adavu segments. 
 ## Project layout
 
 - `backend/` — FastAPI app, audio analysis, catalogue builder, choreography planner, motion preview renderer, and tests.
-- `frontend/` — Static SPA (`index.html`, `assets/styles.css`, `assets/portfolio.css`, `assets/app.js`, `assets/nritya-mark.svg`, `assets/dancer3d.js`) served directly by FastAPI at `/`. No npm build step; Three.js r160 and GLTFLoader are vendored under `assets/vendor/` with their MIT license.
+- `frontend/` — Static SPA (`index.html`, `assets/styles.css`, `assets/app.js`, `assets/dancer3d.js`, `assets/nritya-mark.svg`, and self-hosted `assets/fonts/`) served directly by FastAPI at `/`. `assets/portfolio.css` remains only as an empty deprecation stub. No npm build step; Three.js r160 and GLTFLoader are vendored under `assets/vendor/` with their MIT license.
 - `scripts/` — Inventory, catalogue build, extraction, beat diagnostics, scoring, render helpers, licensed Hugging Face download, mudra training, catalogue annotation, recorded-join-prior training, and deterministic renderer validation.
 - `data/imported_models/bharathanatyam-dancer/derived/` — Local-only static GLB, 4×4 transparent turntable atlas, auto-rigged skinned GLB, and retarget manifest derived from the supplied FBX. Gitignored.
 - `data/` — Local dataset, MediaPipe models, extracted motion, catalogue, boundary summaries, jobs, annotations, sample audio, imported model source, and scratch reports. Gitignored.
@@ -30,6 +30,10 @@ The dancer is assembled from retrieved and time-warped recorded adavu segments. 
 - `docs/` — Inventory report, API contract notes, and progress/decision log.
 - `backend/requirements-phase0.txt` — Minimal inventory/test dependencies.
 - `backend/requirements-phase1.txt` — Full runtime dependencies (FastAPI, librosa, Demucs, MediaPipe, PyTorch, pytest, etc.).
+
+### Frontend design
+
+The studio uses one dark design system in `frontend/assets/styles.css`, adapted from the Suno `DESIGN.md` direction in the Open Design library: a warm near-black canvas, Newsreader display serif, Manrope UI sans, a stage-gold accent, hairline borders, pill actions, and no drop shadows. Fonts are self-hosted OFL WOFF2 files under `frontend/assets/fonts/` with their licenses, so there is no runtime Google Fonts request. `assets/portfolio.css` is an empty deprecation stub, and every DOM ID used by `assets/app.js` is preserved.
 
 ## Setup
 
@@ -88,12 +92,12 @@ The dancer is assembled from retrieved and time-warped recorded adavu segments. 
 
 ## Using the website
 
-1. In **Source**, drop/choose an audio or video file, or click **Use 30-second demo excerpt**.
-2. In **Rhythm & mapping**, choose tala, tempo interpretation, sam index, offset, frame rate, seed, Demucs separation, unconfirmed adavus, and adavu filters.
+1. In **Choose your music**, drop/choose an audio or video file, or click **Use the 30-second demo**.
+2. In **Shape the rhythm**, choose tala, tempo interpretation, sam index, offset, frame rate, seed, percussion separation, unconfirmed adavus, and adavu filters.
 3. Click **Generate choreography**. Progress steps report upload, analysis, planning, and frame preparation.
 4. Use the transport bar to play, pause, seek, change speed, or loop. The stage follows `audio.currentTime`.
-5. The locally auto-rigged 3D dancer is the default stage when its local assets are present; the **3D dancer · recorded poses** badge confirms it is active. If loading fails or assets are missing, the stage reports **3D unavailable · 2D pose preview**. Click **Source sculpt · static** to hide or show the labelled FBX atlas inset; it never changes the generated choreography.
-6. Review **Overview**, **Rhythm**, **Quality**, and **Phrase timeline** tabs. **JSON** downloads the full job; **Export MP4** renders and opens the result in a modal.
+5. The locally auto-rigged 3D dancer is the default stage when its local assets are present; the **3D dancer · recorded poses** badge confirms it is active. If loading fails or assets are missing, the stage reports **3D unavailable · 2D pose preview**. When the atlas is available, **Source sculpt · static** toggles the labelled FBX inset; it never changes the generated choreography.
+6. Review **Overview**, **Rhythm**, **Quality**, and **Phrase timeline** tabs. **Download JSON** downloads the full job; **Export MP4** renders and opens the result in a modal.
 
 If a saved job has no retained source media, its subtitle reads `JSON only (no retained audio)`, its audio source is `null`, and MP4 export is disabled.
 
@@ -103,7 +107,7 @@ If a saved job has no retained source media, its subtitle reads `JSON only (no r
 |---|---|---|
 | `GET` | `/api/health` | Status, CUDA/GPU, catalogue summary, frontend and demo availability |
 | `GET` | `/api/catalogue` | Catalogue summary; `include_units`, `include_unconfirmed` |
-| `POST` | `/api/catalogue/rebuild` | Rebuild the catalogue from local extracted motion |
+| `POST` | `/api/catalogue/rebuild` | Rebuild the catalogue from local extracted motion (localhost or `X-Admin-Token` when `NRITYA_ADMIN_TOKEN` is set) |
 | `POST` | `/api/choreography/generate` | Upload media and generate a saved choreography job |
 | `GET` | `/api/choreography/{job_id}` | Full saved job, including `audio_analysis`, `affect`, `affect_timeline`, frames, and `source_available` |
 | `GET` | `/api/jobs` | Recent jobs, newest first, with `source_available` |
@@ -113,7 +117,7 @@ If a saved job has no retained source media, its subtitle reads `JSON only (no r
 | `GET` | `/api/reference-model/glb` | Auto-rigged skinned GLB bytes (`404` when absent) |
 | `GET` | `/api/demo-info` | Demo excerpt metadata and availability |
 | `GET` | `/api/demo-audio` | Demo MP3 bytes |
-| `POST` | `/api/choreography/{job_id}/render` | Render retained media to MP4 (`max_seconds`, `width`, `height`) |
+| `POST` | `/api/choreography/{job_id}/render` | Render retained media to MP4 (`max_seconds` defaults to `0` = full duration; `width`, `height`) |
 | `GET` | `/api/media/{job_id}/source` | Retained uploaded source media |
 | `GET` | `/api/media/{job_id}/preview.mp4` | Rendered MP4 |
 | `GET` | `/` | Static browser studio |
@@ -125,19 +129,24 @@ If a saved job has no retained source media, its subtitle reads `JSON only (no r
 
 Observed in this workspace after the final implementation edits:
 
-- Pre-work push was verified at `50de383` on `main` / `origin/main`; the mannequin, dataset, and training work below remains uncommitted.
+- Repository baseline: `main` at `66d9ccd` (tracking `origin/main`); this session's hand-depth, backend-hardening, redesign, test, and documentation changes are uncommitted.
 - `node --check frontend/assets/app.js` and a module check of `frontend/assets/dancer3d.js` — passed, no output.
-- `node scripts/validate_renderer.js` — `VERDICT: PASS · 44 fills, 87 strokes, 20 ellipses, 32 mannequin fills, 42 hand-landmark strokes, 1 atlas draws`.
-- `.venv\Scripts\python.exe -m pytest backend/tests -q` — `39 passed` (latest run `61.96s`), including missing/present atlas and rigged-GLB API cases.
+- `node scripts/validate_renderer.js` — `VERDICT: PASS · default 3D load, 44 fills, 86 strokes, 20 ellipses, 32 mannequin fills, 42 hand-landmark strokes, 0 atlas draws`; the validator also asserts the single stylesheet, no `portfolio.css` link, core stage/health IDs, local fonts, the accent token, and reduced-motion handling.
+- Redesign contract audit: `98` unique IDs in `frontend/index.html` (`97` original IDs preserved, plus `hero-title` for `aria-labelledby`); all `85` `$()` hooks used by `assets/app.js` are present; `styles.css` has balanced braces and no duplicate IDs.
+- `.venv\Scripts\python.exe -m pytest backend/tests -q` — `44 passed in 63.72s`, including the crop-to-frame hand-depth conversion, missing/present atlas, and rigged-GLB API cases.
+- Hand-depth calibration on job `052b00766dd4` (adaptive scale `0.2376`): depth-clamp saturation `69.9% → 3.1%` (left) and `75.8% → 0.4%` (right); palm planarity `0.072 → 0.176` (left) and `0.076 → 0.197` (right); finger segment-length CV `0.316 → 0.258` (left) and `0.323 → 0.260` (right). Correctly extracted jobs evaluate to a scale near `1.0`, so depth is not double-damped. `X`/`Y` landmarks are untouched and no finger pose is invented.
 - `GET http://127.0.0.1:8000/api/reference-model` — `200` with `available: true`, `frame_count: 16`, `grid: {"columns":4,"rows":4}`, `tile_size: 512`, and `rigged: true`; `/api/reference-model/atlas` and `/api/reference-model/glb` both returned `200` in the live browser (GLB `62,614,544` bytes, `7,972 ms`).
 - Mudra training used `5040` images from `28` classes, produced a `(8810, 42)` feature matrix, and recorded held-out grouped-by-image metrics: accuracy `0.7026`, balanced accuracy `0.7046`, macro F1 `0.6947`, weighted F1 `0.6968`.
 - Recorded-join training used `404` recorded adjacent joins and `990` hard negatives from `32` source clips, with a source-grouped split (`301/600` train, `103/206` held out) over `11` boundary-flow features. Held-out metrics: accuracy `0.9644`, balanced accuracy `0.9684`, ROC AUC `0.9962`, average precision `0.9930`, chance `0.3333`. The separately reported endpoint-distance baseline ROC AUC was `1.0`, which is why endpoint distance is excluded from model features.
 - Catalogue annotation produced `459` annotated units with `25` distinct mudra labels from existing detected landmarks.
 - Earlier browser flows (before the renderer swap) produced jobs `5d69ad64eda8` and `957346365ea9`, with JSON download and MP4 export in `16,660 ms`.
 - The rewritten SPA was checked in live `1440×900` and `390×844` iframe viewports (not physical devices): both loaded with `motion-ready`, the reference button visible with text `Source sculpt · static`, and `aria-pressed` changing `true → false → true` on click. Desktop computed layout had a two-column `.studio-grid`, four-column `.how-grid`, visible `.topnav`, hidden `.menu-toggle`, and sticky process steps; mobile-width layout had single-column grids, hidden `.topnav`, visible `.menu-toggle`, and relative process steps. No console errors were observed.
-- After reverting the default stage, `http://127.0.0.1:8000/` was checked with `motion-ready`, a `451×418` Canvas labelled `Animated Bharatanatyam dancer generated from recorded movement`, an empty `dancer3dMount`, a hidden rig badge, no `/api/reference-model/glb` request, and no console errors. The metadata and atlas endpoints returned `200`.
-- The opt-in URL `http://127.0.0.1:8000/?rig=1` was checked separately: the rig badge became visible, a `408×377` WebGL canvas appeared in `dancer3dMount`, the GLB returned `200` in `7,972 ms`, and no console errors were observed.
-- An earlier opt-in rig verification observed `modulePresent: true`, `rigReady: true`, `mountActive: true`, `rigStatusVisible: true`, a `408×377` WebGL canvas, `19` bound deform bones, and no console errors. `snapshot()` quaternions changed between recorded frames `0` and `90` for all six sampled bones (`hips`, `spine`, `upper_arm.L`, `forearm.R`, `thigh.L`, `shin.R`). Screenshot pixel analysis of the stage crop measured `37.9%` of pixels changing by more than `12/255` between those two frames; visible distortion is why the rig was initially kept opt-in.
+- Default stage (live, this session): `http://127.0.0.1:8000/` reported `rigStatus: "3D dancer · recorded poses"`, mounted a WebGL canvas in `dancer3dMount`, fetched the rigged GLB by default, and logged no console errors.
+- Hand-depth wiring (live, this session): loading a recent job passed a computed job-level `handDepthScale` (e.g. `0.3126`) to the rig for frames with genuine hands; before a job loads, the idle pose uses the per-frame fallback. `snapshot()` hand/index/thumb bone positions and quaternions were all finite, and no errors were logged.
+- Redesigned studio (live, this session): Lighthouse reported **Accessibility 1.00, Best Practices 1.00, SEO 1.00** with zero failures. Iframe checks at `390×844`, `768×900`, `1024×768`, and `1440×900` found no horizontal overflow; the desktop layout showed two-column studio and four-column process grids, while widths `<=900px` hid the top nav and showed the menu toggle.
+- Redesigned studio flow (live, this session): loaded job `816076067fce` from the recent list (BPM `99.4`, `29.4 s`, `7` phrases, `50` beat rows, `49` timeline rows); all four tabs switched, play changed the stage from `READY` to `PERFORMING`, audio advanced, the 3D badge read `3D dancer · recorded poses`, and no console errors were logged. A fresh demo generation completed in `14.6 s` as job `6b1c67eeca26` (`7` phrases, `99.4` BPM).
+- Canvas fallback (live, this session): with the 3D module temporarily unavailable, the stage reported `3D unavailable · 2D pose preview`, mounted no WebGL canvas, and drew a fully lit warm Canvas stage (average RGB `24,16,13`; `97.3%` of sampled lit pixels warm). The module was restored byte-for-byte and the 3D stage returned with no console errors.
+- Historical note: an earlier build kept the rig opt-in behind `?rig=1` because visible skin distortion was observed (`37.9%` of stage pixels changing by more than `12/255` between frames `0` and `90`). The current build loads the rig by default and keeps the 2D mannequin as the failure fallback; the distortion caveat still applies.
 
 ## Accuracy and licensing caveats
 
@@ -149,3 +158,11 @@ Observed in this workspace after the final implementation edits:
 - The supplied dancer FBX is a static, textureless sculpt with no armature, weights, actions, or keyframes. The locally auto-rigged GLB follows recorded body/wrist directions, but its bone heat/nearest-segment weights are approximate, its bind pose is not a neutral T-pose, and finger poses are not synthesized. The live studio uses this 3D model by default when available; backend MP4 export still uses the existing 2D renderer. The atlas is a 16-angle camera turntable of one pose, not Bharatanatyam motion. The source archive did not include a license or attribution file, so all FBX-derived files remain local and gitignored.
 - Dataset: [`vibhuti16/bharatnatyam_adavus`](https://huggingface.co/datasets/vibhuti16/bharatnatyam_adavus), CC BY-NC-ND 4.0, non-commercial research use only. Media, motion, jobs, and exports remain local.
 - Mudra training dataset: [`Samarth0710/bharatanatyam-mudra-dataset`](https://huggingface.co/datasets/Samarth0710/bharatanatyam-mudra-dataset), MIT, pinned at `b3df2f983ef58d25e72d6191d1c4bddbbbbe96ab`. See [`CREDITS.md`](CREDITS.md).
+
+## Deployment / security posture
+
+- This is a local research studio, not a hardened public service. Bind it to loopback for personal use.
+- `POST /api/catalogue/rebuild` is restricted to loopback clients unless `NRITYA_ADMIN_TOKEN` is set; when set, `X-Admin-Token` must match.
+- CORS defaults to `http://127.0.0.1:8000` and `http://localhost:8000`; override with `NRITYA_CORS_ORIGINS`.
+- Job IDs are validated against `[A-Za-z0-9][A-Za-z0-9_-]{0,63}`, uploads are size-capped, and writes use atomic JSON replacement.
+- `POST /api/choreography/generate` and `POST /api/choreography/{job_id}/render` currently have **no authentication or rate limiting**, and saved jobs/sources are **not auto-pruned**. Add your own gateway/auth and a retention policy before exposing them beyond localhost.

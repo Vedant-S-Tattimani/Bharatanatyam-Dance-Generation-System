@@ -47,6 +47,26 @@ ADAVU_ENERGY: dict[str, float] = {
     "UtsangaAdavu": 0.40,
 }
 
+CADENCE_ADAVUS = frozenset({
+    "TheerumanamAdavu",
+    "MandiAdavu",
+    "KattiAdavu",
+    "ThaiThaiThaThamAdavu",
+    "ThaThaiThaHaAdavu",
+})
+LYRICAL_TISRA_ADAVUS = frozenset({
+    "Nattadavu",
+    "ParavalAdavu",
+    "SarukkalAdavu",
+    "ThahathaJamTharithaAdavu",
+})
+PERCUSSIVE_KHANDA_ADAVUS = frozenset({
+    "Thattadavu",
+    "KudithuMettuAdavu",
+    "ThattimettuAdavu",
+    "KarthariAdavu",
+})
+
 
 def _energy_at(energy_curve: list[float] | None, fraction: float) -> float | None:
     """Sample a normalised 0..1 song-energy curve at a relative position."""
@@ -99,6 +119,14 @@ def _normalized_target_energy(
     return float(np.clip(0.35 + 0.55 * blended, 0.35, 0.92))
 
 
+def _infer_tala_cycle(song_beats: list[dict[str, Any]], explicit_tala_beats: int | None = None) -> int:
+    """Resolve the active tala's phrase window length in beats (supporting 5, 6, 7, 8, and 14)."""
+    if explicit_tala_beats and explicit_tala_beats >= 2:
+        return int(explicit_tala_beats)
+    max_pos = max((int(b.get("tala_pos") or 0) for b in song_beats), default=0)
+    return max_pos if max_pos >= 2 else 8
+
+
 def _select_unit_sequence(
     units: list[dict[str, Any]],
     song_beats: list[dict[str, Any]],
@@ -114,8 +142,10 @@ def _select_unit_sequence(
     transition_prior: Any | None = None,
     transition_weight: float = 0.35,
     song_intensity: float | None = None,
+    tala_beats: int | None = None,
+    nadai: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    """Greedily schedule phrase units over song beat windows optimizing tempo, pose, hand continuity, and variety."""
+    """Greedily schedule phrase units over song beat windows aligning natively to Multi-Tala Sam cycles, cadences, and Nadai."""
     excluded_norm = {s.lower() for s in (exclude_stems or set()) if s}
     pool = [
         u
@@ -132,9 +162,13 @@ def _select_unit_sequence(
     beat_times = [float(b["time_s"]) for b in song_beats]
     n_beats = len(beat_times)
     sam_idx = next((i for i, b in enumerate(song_beats) if b.get("is_sam")), 0)
+    cycle_beats = _infer_tala_cycle(song_beats, tala_beats)
+    window_step = cycle_beats if cycle_beats <= 8 else max(4, cycle_beats // 2)
+    nadai_gati = str((nadai or {}).get("gati") or "chatusra").lower()
+    nadai_conf = float((nadai or {}).get("confidence") or 0.0)
 
     schedule: list[dict[str, Any]] = []
-    cur = sam_idx if 0 < sam_idx < 4 else 0
+    cur = sam_idx if 0 < sam_idx < window_step else 0
     idx_queue: list[tuple[int, int]] = [(0, cur)] if cur > 0 else []
 
     recent_adavus: list[str] = []
@@ -150,10 +184,17 @@ def _select_unit_sequence(
             w_start, w_end = idx_queue.pop(0)
         else:
             w_start = cur
-            w_end = min(n_beats - 1, cur + 8)
+            max_end = min(n_beats - 1, cur + window_step)
+            # Align window end cleanly onto next Sam beat when cycling multi-tala (5, 6, 7, 8, 14)
+            next_sam = next(
+                (j for j in range(cur + 2, min(n_beats, cur + window_step + 2)) if song_beats[j].get("is_sam")),
+                None,
+            )
+            w_end = next_sam if (next_sam is not None and (cycle_beats <= 8 or next_sam - cur <= window_step + 1)) else max_end
             if w_end <= w_start:
                 break
         n_intervals = w_end - w_start
+        window_cadence_end = bool(song_beats[w_end].get("is_cadence_end"))
         target_energy = _normalized_target_energy(
             energy_curve,
             beat_times[w_start] / max(song_duration_s, beat_times[-1], 1e-6),
@@ -172,7 +213,12 @@ def _select_unit_sequence(
 
         for cand_i, u in enumerate(pool):
             u_intervals = len(u["beat_times_s"]) - 1
-            length_pen = 0.0 if u_intervals >= n_intervals else (n_intervals - u_intervals) * 1.2
+            if u_intervals < n_intervals:
+                length_pen = (n_intervals - u_intervals) * 1.2
+            elif u_intervals == n_intervals:
+                length_pen = -0.08
+            else:
+                length_pen = min(0.25, (u_intervals - n_intervals) * 0.04)
             tempo_pen = abs(math.log2(max(song_bpm, 30.0) / max(float(u["bpm"]), 30.0))) * 1.5
             pose_pen = _pose_distance(prev_end_pose, u["start_pose"]) * 1.2 if prev_end_pose else 0.0
             hand_pen = (
@@ -214,10 +260,18 @@ def _select_unit_sequence(
             transition_term = (
                 transition_weight * (1.0 - float(join_score)) if join_score is not None else 0.0
             )
+            cadence_bonus = -0.55 if (window_cadence_end and u["adavu"] in CADENCE_ADAVUS) else 0.0
+            nadai_bias = 0.0
+            if nadai_conf >= 0.20:
+                if nadai_gati == "tisra" and u["adavu"] in LYRICAL_TISRA_ADAVUS:
+                    nadai_bias = -0.22
+                elif nadai_gati == "khanda" and u["adavu"] in PERCUSSIVE_KHANDA_ADAVUS:
+                    nadai_bias = -0.22
             jitter = float(rng.uniform(0.0, 0.03))
             score = (
                 length_pen + tempo_pen + pose_pen + hand_pen + hand_bonus
-                + repeat_pen + energy_pen + mudra_term + transition_term + jitter
+                + repeat_pen + energy_pen + mudra_term + transition_term
+                + cadence_bonus + nadai_bias + jitter
             )
             if score < best_score:
                 best_score = score
@@ -244,6 +298,8 @@ def _select_unit_sequence(
             "song_beat_end_idx": w_start + used_intervals,
             "target_beats_s": target_beats,
             "src_beats_s": src_beats,
+            "is_sam_start": bool(song_beats[w_start].get("is_sam")),
+            "is_cadence_end": bool(song_beats[w_start + used_intervals].get("is_cadence_end")),
             "target_energy": round(target_energy, 4) if target_energy is not None else None,
             "mudra_labels": best_mudra_labels,
             "mudra_confidence": round(best_mudra_confidence, 4),
@@ -638,6 +694,8 @@ def plan_choreography(
     units = catalogue.get("units", [])
 
     affect = audio_analysis.get("affect") or {}
+    tala_beats = int(audio_analysis.get("tala_beats") or _infer_tala_cycle(song_beats))
+    nadai_info = audio_analysis.get("nadai") or (audio_analysis.get("musical_patterns") or {}).get("nadai")
     schedule = _select_unit_sequence(
         units=units,
         song_beats=song_beats,
@@ -653,6 +711,8 @@ def plan_choreography(
         transition_prior=transition_prior,
         transition_weight=transition_weight,
         song_intensity=affect.get("intensity_score"),
+        tala_beats=tala_beats,
+        nadai=nadai_info,
     )
     if not schedule:
         raise RuntimeError("No matching phrase units available in catalogue for the song beat grid.")
@@ -756,12 +816,16 @@ def plan_choreography(
             float(_normalized_target_energy(ec, float(k) / max(1, n_bt - 1), intensity) or 0.55)
             for k in range(n_bt)
         ] if ec and n_bt >= 2 else None
+        sam_times_s = [float(b["time_s"]) for b in song_beats if b.get("is_sam")]
+        cadence_times_s = [float(b["time_s"]) for b in song_beats if b.get("is_cadence_end")]
         refinement_info = motion_refiner.refine_sequence(
             frames=all_frames,
             boundary_indices=boundary_indices,
             beat_times_s=eval_beat_times,
             song_bpm=song_bpm,
             beat_energies=bt_energies,
+            sam_times_s=sam_times_s,
+            cadence_times_s=cadence_times_s,
         )
 
     for f_i, fr in enumerate(all_frames):
@@ -789,6 +853,10 @@ def plan_choreography(
     return {
         "song_bpm": round(song_bpm, 2),
         "tala": audio_analysis.get("tala", "Adi"),
+        "tala_beats": tala_beats,
+        "nadai": nadai_info or {"gati": "chatusra", "subdivision": 4, "confidence": 0.0},
+        "sam_aligned_phrases": sum(1 for s in schedule if s.get("is_sam_start")),
+        "cadence_hits": sum(1 for s in schedule if s.get("is_cadence_end")),
         "separation_backend": audio_analysis.get("separation_backend"),
         "beat_source": beat_source,
         "affect": audio_analysis.get("affect"),

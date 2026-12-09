@@ -301,6 +301,39 @@ def _snap_beats_to_percussive_onsets(
     return snapped
 
 
+def detect_nadai(beats_s: np.ndarray | list[float], onsets_s: np.ndarray | list[float]) -> dict[str, Any]:
+    """Estimate Carnatic Nadai/Gati sub-beat subdivision (tisra=3, chatusra=4, khanda=5) from inter-beat onsets."""
+    beats_arr = np.asarray(beats_s, dtype=float)
+    onsets_arr = np.asarray(onsets_s, dtype=float)
+    if len(beats_arr) < 2 or len(onsets_arr) < 4:
+        return {"gati": "chatusra", "subdivision": 4, "confidence": 0.0}
+    phases: list[float] = []
+    for k in range(len(beats_arr) - 1):
+        t0, t1 = float(beats_arr[k]), float(beats_arr[k + 1])
+        dur = t1 - t0
+        if dur <= 0.15 or dur >= 2.0:
+            continue
+        i0 = int(np.searchsorted(onsets_arr, t0 + 0.06 * dur, side="left"))
+        i1 = int(np.searchsorted(onsets_arr, t1 - 0.06 * dur, side="right"))
+        for ot in onsets_arr[i0:i1]:
+            phases.append((float(ot) - t0) / dur)
+    if len(phases) < 4:
+        return {"gati": "chatusra", "subdivision": 4, "confidence": 0.0}
+    ph = np.asarray(phases, dtype=float)
+    scores = {
+        sub: float(np.mean(np.cos(2.0 * np.pi * sub * ph)))
+        for sub in (3, 4, 5)
+    }
+    names = {3: "tisra", 4: "chatusra", 5: "khanda"}
+    ranked = sorted(scores.items(), key=lambda kv: kv[1], reverse=True)
+    best_sub, best_val = ranked[0]
+    second_val = ranked[1][1]
+    if best_val <= 0.15:
+        return {"gati": "chatusra", "subdivision": 4, "confidence": 0.0}
+    conf = round(float(np.clip((best_val - second_val) / max(1.0 - ranked[-1][1], 1e-3), 0.0, 1.0)), 4)
+    return {"gati": names[best_sub], "subdivision": int(best_sub), "confidence": conf}
+
+
 def analyze_audio(
     audio_path: Path,
     tala_name: str = "adi",
@@ -435,6 +468,43 @@ def analyze_audio(
         "basis": "heuristic RMS loudness + spectral brightness + onset density + tempo (not an emotion classifier)",
     }
 
+    nadai_info = detect_nadai(beat_times, perc_onsets)
+
+    beat_energies = []
+    beat_densities = []
+    for i, t in enumerate(beat_times):
+        t_next = float(beat_times[i + 1]) if i + 1 < len(beat_times) else min(duration_s, float(t) + (60.0 / max(bpm_median, 1.0)))
+        f0 = int(librosa.time_to_frames(float(t), sr=sr, hop_length=HOP))
+        f1 = max(f0 + 1, int(librosa.time_to_frames(t_next, sr=sr, hop_length=HOP)))
+        f0 = min(f0, max(0, len(rms_norm) - 1))
+        f1 = min(f1, len(rms_norm))
+        energy = float(rms_norm[f0:f1].mean()) if len(rms_norm) else 0.0
+        beat_energies.append(energy)
+        o0 = int(np.searchsorted(perc_onsets, float(t) - 0.04, side="left"))
+        o1 = int(np.searchsorted(perc_onsets, t_next - 0.02, side="right"))
+        beat_densities.append(float(max(0, o1 - o0)))
+
+    med_dens = float(np.median(beat_densities)) if beat_densities else 1.0
+    med_dens = max(med_dens, 1.0)
+    cadence_windows: list[dict[str, Any]] = []
+    cadence_sam_set: set[int] = set()
+    for i in range(2, len(beat_times)):
+        if int(tala_positions[i]) != 1:
+            continue
+        pre_dens = float(np.mean(beat_densities[i - 2 : i]))
+        pre_energy = float(np.mean(beat_energies[max(0, i - 3) : i]))
+        sam_energy = beat_energies[i]
+        dens_ratio = pre_dens / med_dens
+        if dens_ratio >= 1.35 and sam_energy >= max(pre_energy * 1.02, 0.15):
+            cad_score = round(float(min(1.0, 0.5 * (dens_ratio - 1.0) + 0.5 * max(0.0, sam_energy - pre_energy) * 3.0)), 4)
+            cadence_sam_set.add(i)
+            cadence_windows.append({
+                "sam_beat_index": int(i),
+                "start_beat_index": int(max(0, i - 3)),
+                "time_s": round(float(beat_times[i]), 4),
+                "score": cad_score,
+            })
+
     if len(beat_times) >= 3:
         ibis_all = np.diff(beat_times)
         tempo_stability = round(float(max(0.0, 1.0 - np.std(ibis_all) / max(float(np.mean(ibis_all)), 1e-4))), 4)
@@ -446,23 +516,21 @@ def analyze_audio(
         "dynamic_range": round(energy_peak - energy_mean, 4),
         "rhythmic_density_per_10s": onset_density_10s,
         "tala_cycles_estimated": round(len(beat_times) / max(tala.beats, 1), 2),
+        "nadai": nadai_info,
+        "cadence_count": len(cadence_windows),
+        "cadence_windows": cadence_windows,
     }
 
     beat_records = []
     for i, t in enumerate(beat_times):
-        t_next = float(beat_times[i + 1]) if i + 1 < len(beat_times) else min(duration_s, float(t) + (60.0 / max(bpm_median, 1.0)))
-        f0 = int(librosa.time_to_frames(float(t), sr=sr, hop_length=HOP))
-        f1 = max(f0 + 1, int(librosa.time_to_frames(t_next, sr=sr, hop_length=HOP)))
-        f0 = min(f0, max(0, len(rms_norm) - 1))
-        f1 = min(f1, len(rms_norm))
-        energy = float(rms_norm[f0:f1].mean()) if len(rms_norm) else 0.0
         beat_records.append({
             "index": i,
             "time_s": round(float(t), 4),
             "tala_pos": int(tala_positions[i]),
             "is_sam": bool(tala_positions[i] == 1),
+            "is_cadence_end": i in cadence_sam_set,
             "local_bpm": round(float(local_bpms[i]), 2),
-            "energy": round(energy, 4),
+            "energy": round(beat_energies[i], 4),
         })
 
     analysis = {
@@ -471,6 +539,7 @@ def analyze_audio(
         "sample_rate": sr,
         "tala": tala.name,
         "tala_beats": tala.beats,
+        "nadai": nadai_info,
         "separation_backend": sep_backend,
         "separation_detail": sep_detail,
         "tempo_octave_check": octave_note,

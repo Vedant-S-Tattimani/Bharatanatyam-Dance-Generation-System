@@ -196,6 +196,32 @@ def rotate_y(points: np.ndarray, yaw_rad: float) -> np.ndarray:
     return out
 
 
+def map_hand_crop_to_frame(
+    hl: list,
+    x0: int,
+    y0: int,
+    x1: int,
+    y1: int,
+    width: int,
+    height: int,
+) -> np.ndarray:
+    """
+    Map MediaPipe crop-normalized hand landmarks to full-frame normalized units.
+
+    x/y are remapped by the crop offset and size. MediaPipe z uses roughly the
+    same scale as the crop's x (normalized by crop width), so it must be rescaled
+    by crop_width / frame_width to share the full-frame scale of x. Leaving z in
+    crop units inflates depth by the frame/crop width ratio, which makes the 3D
+    rig's hands fold out of plane.
+    """
+    crop_w = x1 - x0
+    crop_h = y1 - y0
+    return np.array([
+        [(pt.x * crop_w + x0) / width, (pt.y * crop_h + y0) / height, pt.z * crop_w / width]
+        for pt in hl
+    ], dtype=float)
+
+
 def verify_and_assign_hand(
     hand_img_pts: np.ndarray,
     expected_side: str,
@@ -553,11 +579,10 @@ def extract_clip_motion(
                     hres = hand_lm.detect(mp.Image(image_format=mp.ImageFormat.SRGB, data=crop))
                     if hres.hand_landmarks:
                         hl = hres.hand_landmarks[0]
-                        # Map back to full-frame normalized [0, 1] coords
-                        h_full = np.array([
-                            [(pt.x * (x1 - x0) + x0) / width, (pt.y * (y1 - y0) + y0) / height, pt.z]
-                            for pt in hl
-                        ], dtype=float)
+                        # Map back to full-frame normalized [0, 1] coords. MediaPipe z is
+                        # depth scaled like the crop's x, so it is rescaled by crop/frame
+                        # width as well; otherwise depth is inflated ~5-7x.
+                        h_full = map_hand_crop_to_frame(hl, x0, y0, x1, y1, width, height)
                         ok_side, _ = verify_and_assign_hand(h_full, side, img_arr, torso_px, width, height)
                         if ok_side:
                             if side == "left":

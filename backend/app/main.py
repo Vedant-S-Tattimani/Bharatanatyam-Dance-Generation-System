@@ -1,10 +1,10 @@
 """
-main.py – Step 5: FastAPI service for Nritya Bharatanatyam choreography generation.
+main.py – FastAPI service for Nritya Bharatanatyam choreography generation.
 
 Endpoints:
   GET  /api/health                  – Health, CUDA GPU status, and loaded catalogue summary
   GET  /api/catalogue               – List adavu categories, phrase units, and quality rules
-  POST /api/catalogue/rebuild       – Rebuild data/catalogue/catalogue.json from extracted motion
+  POST /api/catalogue/rebuild       – Rebuild data/catalogue/catalogue.json (localhost or admin token only)
   POST /api/choreography/generate   – Analyze uploaded song audio/video & return synchronized choreography
   GET  /api/choreography/{job_id}   – Fetch a previously generated choreography JSON by job ID
   POST /api/choreography/{job_id}/render – Render a saved job into an MP4 animation
@@ -15,19 +15,28 @@ Endpoints:
   GET  /api/reference-model/glb      – Auto-rigged skinned GLB bytes (when present)
   GET  /api/demo-audio              – Bundled demo excerpt (when present)
   GET  /                            – Nritya web studio (when frontend is installed)
+
+Environment variables:
+  NRITYA_ADMIN_TOKEN   – When set, required in the X-Admin-Token header for catalogue rebuilds.
+  NRITYA_CORS_ORIGINS  – Comma-separated allowed origins (defaults to localhost:8000).
 """
 
 from __future__ import annotations
 
+import functools
 import json
+import logging
 import mimetypes
 import os
+import re
+import secrets
 import shutil
+import threading
 import uuid
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -41,21 +50,171 @@ from app.motion.refiner import MotionRefiner
 from app.motion.transition_prior import TransitionPrior
 from app.planner.choreographer import plan_choreography
 
+logger = logging.getLogger(__name__)
+
 ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_CATALOGUE_PATH = ROOT / "data" / "catalogue" / "catalogue.json"
-DEFAULT_OUTPUT_DIR = ROOT / "data" / "output"
-DEFAULT_TMP_DIR = ROOT / "data" / ".tmp"
+
+# New job IDs are uuid4().hex[:12]; reads also accept legacy safe filename tokens.
+JOB_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
+ALLOWED_MEDIA_SUFFIXES = frozenset(
+    {".wav", ".mp3", ".m4a", ".flac", ".ogg", ".aac", ".mp4", ".mov", ".mkv", ".webm"}
+)
+MAX_UPLOAD_BYTES = 500 * 1024 * 1024
+UPLOAD_CHUNK_BYTES = 1024 * 1024
+SUMMARY_SUFFIX = ".summary.json"
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
+DEFAULT_CORS_ORIGINS = ("http://127.0.0.1:8000", "http://localhost:8000")
+ADMIN_TOKEN_ENV = "NRITYA_ADMIN_TOKEN"
+CORS_ORIGINS_ENV = "NRITYA_CORS_ORIGINS"
+
+_rebuild_lock = threading.Lock()
+_render_lock = threading.Lock()
 
 
-def _ensure_d_drive_scratch() -> None:
+def _ensure_d_drive_scratch(tmp_dir: Path) -> None:
     """Keep scratch files and model caches on D: when the repo lives on D:."""
     if ROOT.drive.upper() == "D:":
-        DEFAULT_TMP_DIR.mkdir(parents=True, exist_ok=True)
+        tmp_dir.mkdir(parents=True, exist_ok=True)
         torch_dir = ROOT / "models" / "weights" / "torch_cache"
         torch_dir.mkdir(parents=True, exist_ok=True)
         os.environ.setdefault("TORCH_HOME", str(torch_dir))
-        os.environ["TMP"] = str(DEFAULT_TMP_DIR)
-        os.environ["TEMP"] = str(DEFAULT_TMP_DIR)
+        os.environ["TMP"] = str(tmp_dir)
+        os.environ["TEMP"] = str(tmp_dir)
+
+
+@functools.lru_cache(maxsize=1)
+def _cuda_info() -> tuple[bool, str | None]:
+    """CUDA availability is fixed for the life of the process, so query it once."""
+    if not torch.cuda.is_available():
+        return False, None
+    return True, torch.cuda.get_device_name(0)
+
+
+def _validate_job_id(job_id: str) -> str:
+    if not JOB_ID_PATTERN.fullmatch(job_id):
+        raise HTTPException(status_code=400, detail="Invalid job_id")
+    return job_id
+
+
+def _media_suffix(filename: str | None) -> str:
+    suffix = Path(filename or "").suffix.lower()
+    if suffix not in ALLOWED_MEDIA_SUFFIXES:
+        raise HTTPException(
+            status_code=415,
+            detail=f"Unsupported media type. Allowed: {', '.join(sorted(ALLOWED_MEDIA_SUFFIXES))}",
+        )
+    return suffix
+
+
+def _save_upload(upload: UploadFile, destination: Path, max_bytes: int = MAX_UPLOAD_BYTES) -> None:
+    """Stream the upload to disk, rejecting it once it exceeds the size limit."""
+    written = 0
+    with destination.open("wb") as out:
+        while chunk := upload.file.read(UPLOAD_CHUNK_BYTES):
+            written += len(chunk)
+            if written > max_bytes:
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"Upload exceeds the {max_bytes // (1024 * 1024)} MB limit",
+                )
+            out.write(chunk)
+
+
+def _read_json_dict(path: Path) -> dict[str, Any]:
+    """Return the JSON object at path, or an empty dict if it is missing or invalid."""
+    if not path.is_file():
+        return {}
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return loaded if isinstance(loaded, dict) else {}
+
+
+def _write_json_atomic(path: Path, data: Any) -> None:
+    """Write JSON via a temp file so readers never observe a partial file."""
+    tmp_path = path.with_name(path.name + ".tmp")
+    tmp_path.write_text(json.dumps(data, separators=(",", ":")), encoding="utf-8")
+    tmp_path.replace(path)
+
+
+def _summary_from_job(job_id: str, data: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "job_id": job_id,
+        "source_file": (data.get("audio_analysis") or {}).get("source_file"),
+        "song_bpm": data.get("song_bpm"),
+        "tala": data.get("tala"),
+        "duration_s": data.get("duration_s"),
+        "phrase_count": data.get("phrase_count"),
+        "adavus_used": data.get("adavus_used", []),
+    }
+
+
+def _generation_response(result: dict[str, Any], analysis: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "job_id": result["job_id"],
+        "song_bpm": result["song_bpm"],
+        "tala": result["tala"],
+        "separation_backend": result["separation_backend"],
+        "beat_source": result["beat_source"],
+        "affect": result.get("affect"),
+        "affect_timeline": result.get("affect_timeline"),
+        "musical_patterns": analysis.get("musical_patterns"),
+        "include_unconfirmed": result["include_unconfirmed"],
+        "excluded_stems": result["excluded_stems"],
+        "fps": result["fps"],
+        "duration_s": result["duration_s"],
+        "n_frames": result["n_frames"],
+        "phrase_count": result["phrase_count"],
+        "adavus_used": result["adavus_used"],
+        "source_stems_used": result["source_stems_used"],
+        "frame_quantization_check_ms": result["frame_quantization_check_ms"],
+        "planned_foot_strikes_vs_beats": result["planned_foot_strikes_vs_beats"],
+        "transition_metrics": result["transition_metrics"],
+        "mudra_planning": result["mudra_planning"],
+        "transition_planning": result["transition_planning"],
+        "motion_refinement": result.get("motion_refinement"),
+        "timeline_events": result["timeline_events"],
+        "frames": result["frames"],
+    }
+
+
+def _require_admin(request: Request) -> None:
+    """Gate destructive catalogue rebuilds behind a token, or localhost when no token is set."""
+    expected = os.environ.get(ADMIN_TOKEN_ENV, "")
+    if expected:
+        supplied = request.headers.get("x-admin-token", "")
+        if secrets.compare_digest(supplied, expected):
+            return
+        raise HTTPException(status_code=403, detail="Invalid or missing X-Admin-Token")
+    client_host = request.client.host if request.client else ""
+    if client_host in LOOPBACK_HOSTS:
+        return
+    raise HTTPException(
+        status_code=403,
+        detail=f"Rebuild is restricted to localhost unless {ADMIN_TOKEN_ENV} is set",
+    )
+
+
+def _cors_origins() -> list[str]:
+    raw = os.environ.get(CORS_ORIGINS_ENV, "")
+    origins = [origin.strip() for origin in raw.split(",") if origin.strip()]
+    return origins or list(DEFAULT_CORS_ORIGINS)
+
+
+def _load_job_summary(job_file: Path) -> dict[str, Any] | None:
+    """Prefer the small summary sidecar; fall back to the full job for legacy jobs."""
+    summary = _read_json_dict(job_file.with_name(job_file.stem + SUMMARY_SUFFIX))
+    if summary:
+        return summary
+    data = _read_json_dict(job_file)
+    if not data:
+        return None
+    return _summary_from_job(data.get("job_id") or job_file.stem, data)
+
+
+def _has_source(out_dir: Path, job_id: str) -> bool:
+    return any((out_dir / job_id).glob("source.*"))
 
 
 def create_app(
@@ -64,11 +223,12 @@ def create_app(
     output_dir: Path | None = None,
 ) -> FastAPI:
     """Build and configure the FastAPI application instance."""
-    _ensure_d_drive_scratch()
+    tmp_dir = root / "data" / ".tmp"
+    _ensure_d_drive_scratch(tmp_dir)
     cat_path = catalogue_path or (root / "data" / "catalogue" / "catalogue.json")
     out_dir = output_dir or (root / "data" / "output")
-    tmp_dir = root / "data" / ".tmp"
     frontend_dir = root / "frontend"
+    dist_dir = frontend_dir / "dist"
     assets_dir = frontend_dir / "assets"
     demo_audio_path = root / "data" / "samples" / "demo.mp3"
     model_path = root / "models" / "mudra_landmark_classifier.joblib"
@@ -89,6 +249,7 @@ def create_app(
         root / "models" / "motion_refiner.pt",
         root / "models" / "motion_refiner.json",
     )
+    catalogue_cache: dict[str, Any] = {"mtime_ns": None, "data": None}
 
     def _model_info() -> dict[str, Any]:
         return {
@@ -108,24 +269,9 @@ def create_app(
     def _reference_info() -> dict[str, Any]:
         """Describe the local derived sculpt atlas and optional auto-rig."""
         available = reference_atlas_path.is_file()
-        manifest: dict[str, Any] = {}
-        if reference_manifest_path.is_file():
-            try:
-                loaded = json.loads(reference_manifest_path.read_text(encoding="utf-8"))
-                if isinstance(loaded, dict):
-                    manifest = loaded
-            except (OSError, ValueError):
-                manifest = {}
+        manifest = _read_json_dict(reference_manifest_path)
         grid = manifest.get("grid") if isinstance(manifest.get("grid"), dict) else None
-
-        rig_manifest: dict[str, Any] = {}
-        if reference_rig_manifest_path.is_file():
-            try:
-                loaded_rig = json.loads(reference_rig_manifest_path.read_text(encoding="utf-8"))
-                if isinstance(loaded_rig, dict):
-                    rig_manifest = loaded_rig
-            except (OSError, ValueError):
-                rig_manifest = {}
+        rig_manifest = _read_json_dict(reference_rig_manifest_path)
         rigged = reference_glb_path.is_file() and bool(rig_manifest)
         return {
             "available": available,
@@ -144,35 +290,42 @@ def create_app(
             },
         }
 
+    def _get_catalogue() -> dict[str, Any]:
+        """Return the catalogue, re-parsing only when the file on disk changes."""
+        if not cat_path.is_file():
+            return build_catalogue(root, out_path=cat_path)
+        mtime_ns = cat_path.stat().st_mtime_ns
+        if catalogue_cache["mtime_ns"] != mtime_ns:
+            catalogue_cache["data"] = load_catalogue(cat_path)
+            catalogue_cache["mtime_ns"] = mtime_ns
+        return catalogue_cache["data"]
+
     app = FastAPI(title="Nritya Bharatanatyam Choreography API", version="1.0.0")
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["*"],
-        allow_methods=["*"],
+        allow_origins=_cors_origins(),
+        allow_methods=["GET", "POST"],
         allow_headers=["*"],
     )
-
-    def _get_catalogue() -> dict[str, Any]:
-        if cat_path.is_file():
-            return load_catalogue(cat_path)
-        return build_catalogue(root, out_path=cat_path)
 
     @app.get("/api/health")
     def health() -> dict[str, Any]:
         cat_summary: dict[str, Any] = {"loaded": cat_path.is_file(), "total_units": 0, "adavu_categories": []}
         if cat_path.is_file():
-            c = load_catalogue(cat_path)
+            c = _get_catalogue()
             cat_summary = {
                 "loaded": True,
                 "total_units": c.get("total_units", 0),
                 "adavu_categories": c.get("adavu_categories", []),
             }
+        cuda_available, gpu_name = _cuda_info()
         return {
             "status": "ok",
-            "cuda_available": bool(torch.cuda.is_available()),
-            "gpu_name": torch.cuda.get_device_name(0) if torch.cuda.is_available() else None,
+            "cuda_available": cuda_available,
+            "gpu_name": gpu_name,
             "catalogue": cat_summary,
-            "frontend_available": (frontend_dir / "index.html").is_file(),
+            "frontend_available": (dist_dir / "index.html").is_file()
+            or (frontend_dir / "index.html").is_file(),
             "demo_audio_available": demo_audio_path.is_file(),
             "mudra_model": {
                 "available": classifier.available,
@@ -188,7 +341,7 @@ def create_app(
         }
 
     @app.get("/api/catalogue")
-    def get_catalogue_summary(include_units: bool = False, include_unconfirmed: bool = True) -> dict[str, Any]:
+    def get_catalogue_summary(include_units: bool = False, include_unconfirmed: bool = False) -> dict[str, Any]:
         c = _get_catalogue()
         if not include_unconfirmed:
             units = [u for u in c.get("units", []) if u.get("confirmed", True)]
@@ -200,47 +353,49 @@ def create_app(
 
     @app.post("/api/catalogue/rebuild")
     def rebuild_catalogue_endpoint(
-        min_segment_s: float = 2.0,
-        min_hand_ratio: float = 0.50,
-        max_scale_cv: float = 0.12,
-        phrase_beats: int = 8,
+        request: Request,
+        min_segment_s: float = Query(2.0, gt=0, le=60),
+        min_hand_ratio: float = Query(0.50, ge=0, le=1),
+        max_scale_cv: float = Query(0.12, gt=0, le=1),
+        phrase_beats: int = Query(8, ge=1, le=64),
     ) -> dict[str, Any]:
-        c = build_catalogue(
-            root,
-            out_path=cat_path,
-            min_segment_s=min_segment_s,
-            min_hand_ratio=min_hand_ratio,
-            max_scale_cv=max_scale_cv,
-            target_phrase_beats=phrase_beats,
-        )
+        _require_admin(request)
+        with _rebuild_lock:
+            c = build_catalogue(
+                root,
+                out_path=cat_path,
+                min_segment_s=min_segment_s,
+                min_hand_ratio=min_hand_ratio,
+                max_scale_cv=max_scale_cv,
+                target_phrase_beats=phrase_beats,
+            )
         return {k: v for k, v in c.items() if k != "units"}
 
     @app.post("/api/choreography/generate")
-    async def generate_choreography(
+    def generate_choreography(
         file: UploadFile = File(...),
         tala: str = Form("adi"),
         use_demucs: bool = Form(True),
-        sam_beat_index: int | None = Form(None),
-        tempo_scale: float = Form(1.0),
-        offset_ms: float = Form(0.0),
-        fps: float = Form(30.0),
+        sam_beat_index: int | None = Form(None, ge=0),
+        tempo_scale: float = Form(1.0, gt=0, le=4.0),
+        offset_ms: float = Form(0.0, ge=-10000, le=10000),
+        fps: float = Form(30.0, gt=0, le=120),
         allowed_adavus: str = Form(""),
         include_unconfirmed: bool = Form(False),
         exclude_stems: str = Form(""),
-        seed: int = Form(42),
+        seed: int = Form(42, ge=0, le=2**32 - 1),
     ) -> dict[str, Any]:
         cat = _get_catalogue()
         if not cat.get("units"):
             raise HTTPException(status_code=400, detail="Catalogue has zero phrase units.")
 
+        suffix = _media_suffix(file.filename)
         tmp_dir.mkdir(parents=True, exist_ok=True)
         out_dir.mkdir(parents=True, exist_ok=True)
         job_id = uuid.uuid4().hex[:12]
-        upload_stem = Path(file.filename or "upload.wav").stem
-        suffix = Path(file.filename or "upload.wav").suffix or ".wav"
+        upload_stem = Path(file.filename or "").stem
         tmp_media = tmp_dir / f"{job_id}{suffix}"
         job_dir = out_dir / job_id
-        job_dir.mkdir(parents=True, exist_ok=True)
         source_media = job_dir / f"source{suffix}"
 
         # Always exclude matching source clip stem so dataset test songs never reuse their own motion
@@ -249,8 +404,8 @@ def create_app(
             excluded_set.add(upload_stem)
 
         try:
-            with tmp_media.open("wb") as f_out:
-                shutil.copyfileobj(file.file, f_out)
+            _save_upload(file, tmp_media)
+            job_dir.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(tmp_media, source_media)
             analysis, _, _ = analyze_audio(
                 tmp_media,
@@ -275,47 +430,29 @@ def create_app(
                 transition_prior=transition_prior if transition_prior.available else None,
                 motion_refiner=motion_refiner if motion_refiner.available else None,
             )
+        except HTTPException:
+            shutil.rmtree(job_dir, ignore_errors=True)
+            raise
+        except Exception:
+            shutil.rmtree(job_dir, ignore_errors=True)
+            logger.exception("Choreography generation failed for upload %s", file.filename)
+            raise HTTPException(status_code=500, detail="Choreography generation failed; see server logs.")
         finally:
             tmp_media.unlink(missing_ok=True)
 
         result = {"job_id": job_id, "audio_analysis": analysis, **choreo}
-        (out_dir / f"{job_id}.json").write_text(json.dumps(result, separators=(",", ":")), encoding="utf-8")
-        return {
-            "job_id": job_id,
-            "song_bpm": result["song_bpm"],
-            "tala": result["tala"],
-            "separation_backend": result["separation_backend"],
-            "beat_source": result["beat_source"],
-            "affect": result.get("affect"),
-            "affect_timeline": result.get("affect_timeline"),
-            "musical_patterns": analysis.get("musical_patterns"),
-            "include_unconfirmed": result["include_unconfirmed"],
-            "excluded_stems": result["excluded_stems"],
-            "fps": result["fps"],
-            "duration_s": result["duration_s"],
-            "n_frames": result["n_frames"],
-            "phrase_count": result["phrase_count"],
-            "adavus_used": result["adavus_used"],
-            "source_stems_used": result["source_stems_used"],
-            "frame_quantization_check_ms": result["frame_quantization_check_ms"],
-            "planned_foot_strikes_vs_beats": result["planned_foot_strikes_vs_beats"],
-            "transition_metrics": result["transition_metrics"],
-            "mudra_planning": result["mudra_planning"],
-            "transition_planning": result["transition_planning"],
-            "motion_refinement": result.get("motion_refinement"),
-            "timeline_events": result["timeline_events"],
-            "frames": result["frames"],
-        }
+        _write_json_atomic(out_dir / f"{job_id}.json", result)
+        _write_json_atomic(out_dir / f"{job_id}{SUMMARY_SUFFIX}", _summary_from_job(job_id, result))
+        return _generation_response(result, analysis)
 
     @app.get("/api/choreography/{job_id}")
     def get_choreography_job(job_id: str) -> dict[str, Any]:
-        if not job_id.isalnum():
-            raise HTTPException(status_code=400, detail="Invalid job_id")
+        _validate_job_id(job_id)
         job_file = out_dir / f"{job_id}.json"
         if not job_file.is_file():
             raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found")
         data = json.loads(job_file.read_text(encoding="utf-8"))
-        data["source_available"] = bool(sorted((out_dir / job_id).glob("source.*")))
+        data["source_available"] = _has_source(out_dir, job_id)
         return data
 
     @app.get("/api/reference-model")
@@ -356,27 +493,20 @@ def create_app(
         return FileResponse(demo_audio_path, media_type="audio/mpeg", filename=demo_audio_path.name)
 
     @app.get("/api/jobs")
-    def list_jobs(limit: int = 20) -> list[dict[str, Any]]:
+    def list_jobs(limit: int = Query(20, ge=1, le=100)) -> list[dict[str, Any]]:
         """List previously generated choreography jobs, newest first."""
         if not out_dir.is_dir():
             return []
-        recent = sorted(out_dir.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+        job_files = [
+            p for p in out_dir.glob("*.json") if not p.name.endswith(SUMMARY_SUFFIX)
+        ]
+        recent = sorted(job_files, key=lambda p: p.stat().st_mtime, reverse=True)
         jobs: list[dict[str, Any]] = []
-        for job_file in recent[: max(1, min(int(limit), 100))]:
-            try:
-                data = json.loads(job_file.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
+        for job_file in recent[:limit]:
+            summary = _load_job_summary(job_file)
+            if summary is None:
                 continue
-            jobs.append({
-                "job_id": data.get("job_id") or job_file.stem,
-                "source_file": (data.get("audio_analysis") or {}).get("source_file"),
-                "song_bpm": data.get("song_bpm"),
-                "tala": data.get("tala"),
-                "duration_s": data.get("duration_s"),
-                "phrase_count": data.get("phrase_count"),
-                "adavus_used": data.get("adavus_used", []),
-                "source_available": bool(sorted((out_dir / job_file.stem).glob("source.*"))),
-            })
+            jobs.append({**summary, "source_available": _has_source(out_dir, job_file.stem)})
         return jobs
 
     @app.get("/api/model-info")
@@ -387,13 +517,15 @@ def create_app(
     @app.post("/api/choreography/{job_id}/render")
     def render_choreography_job(
         job_id: str,
-        max_seconds: float = 60.0,
-        width: int = 960,
-        height: int = 540,
+        max_seconds: float = Query(0.0, ge=0, le=600),
+        width: int = Query(960, ge=160, le=1920),
+        height: int = Query(540, ge=90, le=1080),
     ) -> dict[str, Any]:
-        """Render a saved job into an MP4 animation muxed with its source audio."""
-        if not job_id.isalnum():
-            raise HTTPException(status_code=400, detail="Invalid job_id")
+        """Render a saved job into an MP4 animation muxed with its source audio.
+
+        max_seconds <= 0 renders the full available duration.
+        """
+        _validate_job_id(job_id)
         job_file = out_dir / f"{job_id}.json"
         if not job_file.is_file():
             raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found")
@@ -403,26 +535,28 @@ def create_app(
         job = json.loads(job_file.read_text(encoding="utf-8"))
         video_path = out_dir / job_id / "preview.mp4"
         beats = (job.get("audio_analysis") or {}).get("beats")
-        render_choreography_video(
-            job,
-            sources[0],
-            video_path,
-            beats=beats,
-            width=int(width),
-            height=int(height),
-            max_seconds=float(max_seconds),
-        )
+        with _render_lock:
+            render_choreography_video(
+                job,
+                sources[0],
+                video_path,
+                beats=beats,
+                width=width,
+                height=height,
+                max_seconds=max_seconds,
+            )
+        job_duration = job.get("duration_s")
+        limit = float(job_duration) if max_seconds <= 0 and job_duration is not None else float(max_seconds)
+        duration = limit if job_duration is None else min(limit, float(job_duration))
         return {
             "job_id": job_id,
             "video_url": f"/api/media/{job_id}/preview.mp4",
-            "duration_s": round(float(min(max_seconds, job.get("duration_s", max_seconds))), 2)
-            if max_seconds > 0 else job.get("duration_s"),
+            "duration_s": round(duration, 2),
         }
 
     @app.get("/api/media/{job_id}/source", include_in_schema=False)
     def get_source_media(job_id: str) -> FileResponse:
-        if not job_id.isalnum():
-            raise HTTPException(status_code=400, detail="Invalid job_id")
+        _validate_job_id(job_id)
         sources = sorted((out_dir / job_id).glob("source.*"))
         if not sources:
             raise HTTPException(status_code=404, detail=f"Job '{job_id}' has no retained source media")
@@ -431,15 +565,46 @@ def create_app(
 
     @app.get("/api/media/{job_id}/preview.mp4", include_in_schema=False)
     def get_preview_video(job_id: str) -> FileResponse:
-        if not job_id.isalnum():
-            raise HTTPException(status_code=400, detail="Invalid job_id")
+        _validate_job_id(job_id)
         video_path = out_dir / job_id / "preview.mp4"
         if not video_path.is_file():
             raise HTTPException(status_code=404, detail=f"No preview for job '{job_id}'")
         return FileResponse(video_path, media_type="video/mp4", filename=f"nritya-{job_id}.mp4")
 
     # Static frontend is registered last so API routes always take precedence.
-    if (frontend_dir / "index.html").is_file():
+    if (dist_dir / "index.html").is_file():
+        # Production build from Vite. Hashed assets and self-hosted media are
+        # mounted explicitly; every other non-API path falls back to the SPA so
+        # deep links such as /studio and /library survive a refresh.
+        dist_assets = dist_dir / "assets"
+        if dist_assets.is_dir():
+            app.mount("/assets", StaticFiles(directory=str(dist_assets)), name="assets")
+        for media_name in ("photos", "fonts", "models", "brand"):
+            media_dir = dist_dir / media_name
+            if media_dir.is_dir():
+                app.mount(
+                    f"/{media_name}",
+                    StaticFiles(directory=str(media_dir)),
+                    name=media_name,
+                )
+
+        @app.get("/", include_in_schema=False)
+        def frontend_index() -> FileResponse:
+            return FileResponse(dist_dir / "index.html")
+
+        @app.get("/{full_path:path}", include_in_schema=False)
+        def frontend_spa(full_path: str) -> FileResponse:
+            if full_path == "api" or full_path.startswith("api/"):
+                raise HTTPException(status_code=404, detail="Not Found")
+            base = dist_dir.resolve()
+            candidate = (base / full_path).resolve()
+            if candidate.is_file() and base in candidate.parents:
+                return FileResponse(candidate)
+            return FileResponse(dist_dir / "index.html")
+
+    elif (frontend_dir / "index.html").is_file():
+        # Legacy single-page static frontend retained for existing tests and
+        # installations that have not built the Vite application yet.
 
         @app.get("/", include_in_schema=False)
         def frontend_index() -> FileResponse:
@@ -456,4 +621,20 @@ def create_app(
     return app
 
 
-app = create_app()
+_app_instance: FastAPI | None = None
+
+
+def get_app() -> FastAPI:
+    """Return the process-wide application, creating it on first use."""
+    global _app_instance
+    if _app_instance is None:
+        _app_instance = create_app()
+    return _app_instance
+
+
+def __getattr__(name: str) -> Any:
+    # Lazy `app` attribute so importing this module has no side effects; uvicorn
+    # still resolves `app.main:app` through this hook.
+    if name == "app":
+        return get_app()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

@@ -47,6 +47,7 @@
     dancer3D: null,
     dancer3DActive: false,
     rigInfo: null,
+    handDepthScale: 1,
   };
 
   const canvas = $('dancerCanvas');
@@ -314,9 +315,9 @@
     const floorY = h * 0.84;
 
     const bg = ctx.createLinearGradient(0, 0, 0, h);
-    bg.addColorStop(0, '#12162b');
-    bg.addColorStop(0.55, '#0b0e1a');
-    bg.addColorStop(1, '#070912');
+    bg.addColorStop(0, '#1b100c');
+    bg.addColorStop(0.55, '#120b09');
+    bg.addColorStop(1, '#0b0908');
     ctx.fillStyle = bg;
     ctx.fillRect(0, 0, w, h);
 
@@ -330,7 +331,7 @@
     ctx.quadraticCurveTo(w * 0.5, h * 0.02, w * 0.83, h * 0.25);
     ctx.lineTo(w * 0.83, floorY);
     ctx.stroke();
-    ctx.strokeStyle = 'rgba(98,199,176,0.07)';
+    ctx.strokeStyle = 'rgba(242,180,95,0.06)';
     ctx.beginPath();
     ctx.moveTo(w * 0.22, floorY);
     ctx.lineTo(w * 0.22, h * 0.29);
@@ -354,7 +355,7 @@
     // Floor and reflection pool.
     const pool = ctx.createRadialGradient(w * 0.5, floorY, 2, w * 0.5, floorY, w * 0.36);
     pool.addColorStop(0, 'rgba(216,162,74,0.18)');
-    pool.addColorStop(0.55, 'rgba(98,199,176,0.05)');
+    pool.addColorStop(0.55, 'rgba(201,138,53,0.05)');
     pool.addColorStop(1, 'rgba(0,0,0,0)');
     ctx.save();
     ctx.translate(w * 0.5, floorY);
@@ -389,7 +390,7 @@
     if (beatPulse > 0) {
       ctx.save();
       ctx.globalAlpha = beatPulse * 0.5;
-      ctx.strokeStyle = '#e6785b';
+      ctx.strokeStyle = '#f2b45f';
       ctx.lineWidth = 2;
       ctx.beginPath();
       ctx.ellipse(cx, floorY, scale * (0.35 + (1 - beatPulse) * 0.55), scale * (0.1 + (1 - beatPulse) * 0.16), 0, 0, Math.PI * 2);
@@ -494,7 +495,7 @@
       const p = pts[idx];
       if (!p) continue;
       ctx.globalAlpha = 0.35;
-      ctx.strokeStyle = '#e6785b';
+      ctx.strokeStyle = '#f2b45f';
       ctx.lineWidth = 1.5;
       ctx.beginPath();
       ctx.ellipse(p[0], floorY, scale * 0.13, scale * 0.035, 0, 0, Math.PI * 2);
@@ -523,7 +524,7 @@
     const y = canvasH - cardH - 54;
 
     ctx.save();
-    ctx.fillStyle = 'rgba(14, 13, 19, 0.80)';
+    ctx.fillStyle = 'rgba(11, 9, 8, 0.82)';
     ctx.fillRect(x, y, cardW, cardH);
     ctx.drawImage(state.referenceAtlas, sx, sy, tile, tile, x + cardW * 0.06, y + 8, cardW * 0.88, cardW * 0.88);
     ctx.strokeStyle = 'rgba(240, 217, 157, 0.55)';
@@ -570,6 +571,38 @@
       ];
     }
     return out;
+  }
+
+  // One depth scale per job: normalise MediaPipe hand z so its extent is no larger
+  // than the hand's in-plane X/Y extent. Legacy jobs (crop z divided by full width)
+  // land near the low clamp; jobs extracted after the crop-vs-frame fix land near 1.
+  // A single constant keeps the wrist orientation stable instead of jittering frame to frame.
+  function estimateHandDepthScale(frames) {
+    const ratios = [];
+    for (const frame of frames) {
+      for (const key of ['left_hand_rel', 'right_hand_rel']) {
+        const pts = frame && frame[key];
+        if (!Array.isArray(pts) || pts.length < 21) continue;
+        let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity, minZ = Infinity, maxZ = -Infinity;
+        for (const p of pts) {
+          const x = Number(p[0]) || 0;
+          const y = Number(p[1]) || 0;
+          const z = Number(p[2]) || 0;
+          if (x < minX) minX = x;
+          if (x > maxX) maxX = x;
+          if (y < minY) minY = y;
+          if (y > maxY) maxY = y;
+          if (z < minZ) minZ = z;
+          if (z > maxZ) maxZ = z;
+        }
+        const xy = Math.max(maxX - minX, maxY - minY);
+        const z = maxZ - minZ;
+        if (xy > 1e-4 && z > 1e-4) ratios.push(xy / z);
+      }
+    }
+    if (!ratios.length) return 1;
+    ratios.sort((a, b) => a - b);
+    return clamp(ratios[Math.floor(ratios.length / 2)], 0.05, 1.0);
   }
 
   function frameAtTime(t) {
@@ -715,6 +748,7 @@
         isSam: Boolean(activeBeat && activeBeat.is_sam),
         beatEnergy: activeBeat ? Number(activeBeat.energy) || 0.35 : (state.affect ? Number(state.affect.energy_mean) || 0.35 : 0.35),
         affectLabel: (state.affect && state.affect.label) || 'flowing',
+        handDepthScale: state.frames.length ? state.handDepthScale : undefined,
       });
     }
     updateHUD(t, info);
@@ -857,7 +891,8 @@
         return;
       }
       for (const job of jobs) {
-        const item = document.createElement('div');
+        const item = document.createElement('button');
+        item.type = 'button';
         item.className = 'recent-item';
         if (job.source_available === false) {
           item.classList.add('no-source');
@@ -1079,6 +1114,10 @@
     state.full = full;
     state.sourceAvailable = options.sourceAvailable !== false;
     state.frames = full.frames || summary.frames || [];
+    state.handDepthScale = estimateHandDepthScale(state.frames);
+    if (state.dancer3D && typeof state.dancer3D.resetHandContinuity === 'function') {
+      state.dancer3D.resetHandContinuity();
+    }
     const analysis = full.audio_analysis || {};
     state.beats = analysis.beats || [];
     state.strongOnsets = analysis.strong_onsets_s || [];

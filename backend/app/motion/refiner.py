@@ -260,6 +260,8 @@ class MotionRefiner:
         song_bpm: float,
         beat_energies: list[float] | None = None,
         strength: float = 0.45,
+        sam_times_s: list[float] | None = None,
+        cadence_times_s: list[float] | None = None,
     ) -> dict[str, Any]:
         """
         Apply learned conditional residual refinement around phrase joins and beat impulses.
@@ -350,9 +352,18 @@ class MotionRefiner:
                 c_t = torch.from_numpy(cond.reshape(1, n, 5)).to(self.device)
                 delta = self.model(p_t, c_t, a_t).cpu().numpy().reshape(n, 33, 3)
 
-        # Gate refinement strongly at phrase joins + crisp beat accents, zeroing lower ankle slip
+        # Gate refinement strongly at phrase joins + crisp Sam/cadence beat impulses, zeroing lower ankle slip
         beat_pulse = np.exp(-((np.minimum(phases, 1.0 - phases)) / 0.14) ** 2).astype(np.float32)
-        weight_curve = np.clip(b_mask * 0.85 + beat_pulse * 0.25, 0.0, 1.0) * float(strength)
+        sam_boost = np.zeros(n, dtype=np.float32)
+        if sam_times_s:
+            sam_arr = np.asarray(sam_times_s, dtype=np.float32)
+            dist_sam = np.min(np.abs(times[:, None] - sam_arr[None, :]), axis=1)
+            sam_boost = np.exp(-(dist_sam / 0.10) ** 2).astype(np.float32) * 0.16
+        if cadence_times_s:
+            cad_arr = np.asarray(cadence_times_s, dtype=np.float32)
+            dist_cad = np.min(np.abs(times[:, None] - cad_arr[None, :]), axis=1)
+            sam_boost = np.maximum(sam_boost, np.exp(-(dist_cad / 0.14) ** 2).astype(np.float32) * 0.22)
+        weight_curve = np.clip(b_mask * 0.85 + beat_pulse * 0.22 + sam_boost, 0.0, 1.0) * float(strength)
         # Keep stance feet & ankles anchored cleanly so 0.0 ms strike alignment is untouched
         joint_gate = np.full((33, 3), 0.35, dtype=np.float32)
         joint_gate[list(UPPER_BODY_JOINTS), :] = 1.0

@@ -14,6 +14,7 @@ from app.audio.analyzer import (  # noqa: E402
     analyze_audio,
     apply_tempo_scale,
     compute_beat_error_ms,
+    detect_nadai,
     write_click_track,
 )
 from app.audio.tala import get_tala  # noqa: E402
@@ -124,4 +125,26 @@ def test_tempo_octave_check_slow_sparse_and_fast_click_tracks(tmp_path: Path):
     assert 150.0 <= a_fast_new["bpm_median"] <= 170.0
     err_fast = compute_beat_error_ms([b["time_s"] for b in a_fast_new["beats"]], gt_fast)
     assert err_fast["median_ms"] <= 25.0
+
+
+def test_detect_nadai_identifies_tisra_chatusra_khanda():
+    beats = np.arange(0.0, 5.0, 1.0)
+    tisra_onsets = [b + f for b in beats[:-1] for f in (1.0 / 3.0, 2.0 / 3.0)]
+    res_t = detect_nadai(beats, tisra_onsets)
+    assert res_t["gati"] == "tisra"
+    assert res_t["subdivision"] == 3
+    assert res_t["confidence"] > 0.4
+
+    chat_onsets = [b + f for b in beats[:-1] for f in (0.25, 0.50, 0.75)]
+    res_c = detect_nadai(beats, chat_onsets)
+    assert res_c["gati"] == "chatusra"
+    assert res_c["subdivision"] == 4
+    assert res_c["confidence"] > 0.4
+
+    khanda_onsets = [b + f for b in beats[:-1] for f in (0.2, 0.4, 0.6, 0.8)]
+    res_k = detect_nadai(beats, khanda_onsets)
+    assert res_k["gati"] == "khanda"
+    assert res_k["subdivision"] == 5
+    assert res_k["confidence"] > 0.4
+
 
