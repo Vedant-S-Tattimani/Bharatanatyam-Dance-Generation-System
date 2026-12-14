@@ -1,4 +1,4 @@
-import { useId, useState, type KeyboardEvent } from 'react';
+import { memo, useId, useState, type KeyboardEvent } from 'react';
 import { EnginePanel } from '@/studio/EnginePanel';
 import { PhrasesPanel } from '@/studio/PhrasesPanel';
 import { RecordingPanel } from '@/studio/RecordingPanel';
@@ -20,7 +20,7 @@ interface InspectorProps {
   initialTab?: Tab;
 }
 
-export function Inspector({ job, segments, currentIndex, onSeek, initialTab = 'phrases' }: InspectorProps) {
+export const Inspector = memo(function Inspector({ job, segments, currentIndex, onSeek, initialTab = 'phrases' }: InspectorProps) {
   const [tab, setTab] = useState<Tab>(initialTab);
   const baseId = useId();
 
@@ -75,4 +75,4 @@ export function Inspector({ job, segments, currentIndex, onSeek, initialTab = 'p
       </div>
     </div>
   );
-}
+});

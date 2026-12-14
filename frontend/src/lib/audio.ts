@@ -1,4 +1,10 @@
 let sharedContext: AudioContext | null = null;
+const MAX_PEAK_CACHE_ENTRIES = 12;
+const peakCache = new Map<string, Float32Array>();
+
+export function clearPeakCache(): void {
+  peakCache.clear();
+}
 
 export function getAudioContext(): AudioContext {
   if (sharedContext) return sharedContext;
@@ -21,6 +27,29 @@ export async function decodeAudioUrl(url: string, signal?: AbortSignal): Promise
   const bytes = await response.arrayBuffer();
   if (signal?.aborted) throw new DOMException('Audio loading cancelled.', 'AbortError');
   return getAudioContext().decodeAudioData(bytes.slice(0));
+}
+
+/** Decode and compute cached peak envelopes without retaining multi-MB PCM AudioBuffers in memory. */
+export async function loadAudioPeaksUrl(
+  url: string,
+  signal?: AbortSignal,
+  buckets = 900,
+): Promise<Float32Array> {
+  const cacheKey = `${url}::${buckets}`;
+  const cached = peakCache.get(cacheKey);
+  if (cached) {
+    peakCache.delete(cacheKey);
+    peakCache.set(cacheKey, cached);
+    return cached;
+  }
+  const buffer = await decodeAudioUrl(url, signal);
+  const peaks = computePeaks(buffer, buckets);
+  if (peakCache.size >= MAX_PEAK_CACHE_ENTRIES) {
+    const oldest = peakCache.keys().next().value;
+    if (oldest !== undefined) peakCache.delete(oldest);
+  }
+  peakCache.set(cacheKey, peaks);
+  return peaks;
 }
 
 /** Peak envelope for display only; values are normalised to 0..1. */

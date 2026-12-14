@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { memo, useEffect, useRef } from 'react';
 import { formatTime, prettyAdavu } from '@/lib/format';
 import type { PhraseSegment } from '@/lib/types';
 
@@ -10,7 +10,7 @@ interface PhraseTimelineProps {
   compact?: boolean;
 }
 
-export function PhraseTimeline({
+export const PhraseTimeline = memo(function PhraseTimeline({
   segments,
   duration,
   currentIndex,
@@ -75,4 +75,4 @@ export function PhraseTimeline({
       </ol>
     </div>
   );
-}
+});

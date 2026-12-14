@@ -1,6 +1,15 @@
-import { forwardRef, useCallback, useEffect, useImperativeHandle, useRef, useState } from 'react';
-import { Info, Maximize2, Minimize2 } from 'lucide-react';
-import type { Dancer3DApi } from '@/three/dancer3d';
+import { forwardRef, memo, useCallback, useEffect, useImperativeHandle, useRef, useState } from 'react';
+import { Eye, Grid3x3, Info, Maximize2, Minimize2, RotateCcw } from 'lucide-react';
+import type { Dancer3DApi as LegacyDancer3DApi } from '@/three/dancer3d';
+import type {
+  ActiveRigMode,
+  Dancer3DApi as V2Dancer3DApi,
+  QualityProfile,
+  StageFraming,
+  ValidationPoseSelection,
+} from '@/three/dancer3dV2';
+import { clearClipCache, type ClipBundle, type ExtraPosesBundle } from '@/three/clipLoader';
+import { clearPeakCache } from '@/lib/audio';
 import { usePrefersReducedMotion } from '@/hooks/useMediaQuery';
 import {
   beatAt,
@@ -10,6 +19,7 @@ import {
   onsetPulseAt,
   talaPositionLabel,
 } from '@/studio/job';
+import type { AudioSyncMetrics } from '@/studio/useAudioPlayer';
 import { formatTimecode, prettyAdavu } from '@/lib/format';
 import type { ChoreographyJob, MotionFrame, PhraseSegment } from '@/lib/types';
 
@@ -22,11 +32,26 @@ interface StudioStageProps {
   job: ChoreographyJob | null;
   view: '3d' | '2d';
   onViewChange: (view: '3d' | '2d') => void;
-  framing: 'full' | 'upper' | 'wide';
-  onFramingChange: (framing: 'full' | 'upper' | 'wide') => void;
+  framing: StageFraming;
+  onFramingChange: (framing: StageFraming) => void;
   handDepthScale: number;
   activeSegment: PhraseSegment | null;
+  clipBundle?: ClipBundle | null;
+  extraPoses?: ExtraPosesBundle | null;
+  validationPose?: ValidationPoseSelection | null;
+  onSelectClipById?: (clipId: string) => Promise<void>;
+  onSelectValidationPose?: (pose: ValidationPoseSelection | null) => void;
+  getSyncMetrics?: () => AudioSyncMetrics;
+  getPlaybackState?: () => string;
 }
+
+type AnyDancerApi = LegacyDancer3DApi | V2Dancer3DApi;
+
+function isV2Api(api: AnyDancerApi): api is V2Dancer3DApi {
+  return 'setActiveClip' in api;
+}
+
+const V2_CHARACTER_ENABLED = import.meta.env.VITE_NRITYA_CHARACTER_V2 === 'true';
 
 const POSE_EDGES: Array<[number, number]> = [
   [0, 1], [1, 2], [2, 3], [3, 7],
@@ -175,30 +200,71 @@ function drawPose(ctx: CanvasRenderingContext2D, frame: MotionFrame, width: numb
   drawHand(ctx, points[16], frame.right_hand_rel, scale, centerX, centerY);
 }
 
-export const StudioStage = forwardRef<StudioStageHandle, StudioStageProps>(function StudioStage(
-  { job, view, onViewChange, framing, onFramingChange, handDepthScale, activeSegment },
+export const StudioStage = memo(forwardRef<StudioStageHandle, StudioStageProps>(function StudioStage(
+  {
+    job,
+    view,
+    onViewChange,
+    framing,
+    onFramingChange,
+    handDepthScale,
+    activeSegment,
+    clipBundle,
+    extraPoses,
+    validationPose,
+    onSelectClipById,
+    onSelectValidationPose,
+    getSyncMetrics,
+    getPlaybackState,
+  },
   ref,
 ) {
   const stageRef = useRef<HTMLDivElement>(null);
   const viewportRef = useRef<HTMLDivElement>(null);
   const mountRef = useRef<HTMLDivElement>(null);
   const fallbackRef = useRef<HTMLCanvasElement>(null);
-  const apiRef = useRef<Dancer3DApi | null>(null);
+  const apiRef = useRef<AnyDancerApi | null>(null);
+  const mountedRef = useRef(true);
   const lastFrameRef = useRef<MotionFrame | null>(null);
   const lastTimeRef = useRef(0);
   const jobRef = useRef<ChoreographyJob | null>(job);
   const viewRef = useRef(view);
   const handScaleRef = useRef(handDepthScale);
-  const framingRef = useRef(framing);
+  const framingRef = useRef<StageFraming>(framing);
+  const clipBundleRef = useRef(clipBundle);
+  const extraPosesRef = useRef(extraPoses);
+  const validationPoseRef = useRef(validationPose);
   const timeLabelRef = useRef<HTMLSpanElement>(null);
   const beatLabelRef = useRef<HTMLSpanElement>(null);
+  const hudLabelRef = useRef<HTMLSpanElement>(null);
   const lastLabelRef = useRef(0);
+  const lastHudLabelRef = useRef(0);
   const lastBeatLabelRef = useRef('');
+  const lastClipIdRef = useRef<string | null>(null);
+  const lastValidationKeyRef = useRef<string | null>(null);
+  const loadSeqRef = useRef(0);
+  const activeEngineDisposeRef = useRef<(() => void) | null>(null);
+
+  const onFramingChangeRef = useRef(onFramingChange);
+  const onSelectClipByIdRef = useRef(onSelectClipById);
+  const onSelectValidationPoseRef = useRef(onSelectValidationPose);
+  const getSyncMetricsRef = useRef(getSyncMetrics);
+  const getPlaybackStateRef = useRef(getPlaybackState);
 
   const [status, setStatus] = useState<'loading' | 'ready' | 'fallback'>('loading');
+  const [rigMode, setRigMode] = useState<ActiveRigMode | 'legacy-67'>(
+    V2_CHARACTER_ENABLED ? 'phase3c2-75' : 'legacy-67',
+  );
   const [fallbackReason, setFallbackReason] = useState<string | null>(null);
   const [fullscreen, setFullscreen] = useState(false);
   const [fullscreenError, setFullscreenError] = useState<string | null>(null);
+  const [skeletonVisible, setSkeletonVisible] = useState(false);
+  const [wireframe, setWireframe] = useState(false);
+  const [qualityProfile, setQualityProfile] = useState<QualityProfile>('high');
+  const qualityProfileRef = useRef(qualityProfile);
+  const fallbackReasonRef = useRef(fallbackReason);
+  fallbackReasonRef.current = fallbackReason;
+
   const reduceMotion = usePrefersReducedMotion();
   const reduceMotionRef = useRef(reduceMotion);
 
@@ -206,7 +272,22 @@ export const StudioStage = forwardRef<StudioStageHandle, StudioStageProps>(funct
   viewRef.current = view;
   handScaleRef.current = handDepthScale;
   framingRef.current = framing;
+  clipBundleRef.current = clipBundle;
+  extraPosesRef.current = extraPoses;
+  validationPoseRef.current = validationPose;
+  qualityProfileRef.current = qualityProfile;
   reduceMotionRef.current = reduceMotion;
+  onFramingChangeRef.current = onFramingChange;
+  onSelectClipByIdRef.current = onSelectClipById;
+  onSelectValidationPoseRef.current = onSelectValidationPose;
+  getSyncMetricsRef.current = getSyncMetrics;
+  getPlaybackStateRef.current = getPlaybackState;
+
+  // Phase 3G.3 backend compatibility boundary: live uploaded songs lack validated
+  // 75-bone joint mappings and stay on the verified 67-bone legacy renderer.
+  const isLiveSongForLegacy = V2_CHARACTER_ENABLED && Boolean(job && !clipBundle && !validationPose);
+  const desiredEngine: 'legacy67' | 'v2-75' =
+    !V2_CHARACTER_ENABLED || isLiveSongForLegacy ? 'legacy67' : 'v2-75';
 
   const drawFallback = useCallback((frame: MotionFrame) => {
     const canvas = fallbackRef.current;
@@ -219,36 +300,14 @@ export const StudioStage = forwardRef<StudioStageHandle, StudioStageProps>(funct
     drawPose(ctx, frame, rect.width, rect.height);
   }, []);
 
-  const renderAt = useCallback((time: number) => {
-    lastTimeRef.current = time;
+  const flushHud = useCallback((time: number, force = false) => {
     const activeJob = jobRef.current;
-    const frame = activeJob
-      ? findFrameAtTime(activeJob.frames, time) ?? idleFrame()
-      : idleFrame();
-    lastFrameRef.current = frame;
-
     const beat = activeJob ? beatAt(activeJob.audio_analysis.beats, time) : null;
-    const options = {
-      beatPulse: activeJob ? beatPulseAt(activeJob.audio_analysis.beats, time) : 0,
-      onsetPulse: activeJob ? onsetPulseAt(activeJob.audio_analysis.perc_onsets_s, time) : 0,
-      isSam: Boolean(beat?.is_sam),
-      beatEnergy: beat?.energy ?? 0.35,
-      affectLabel: activeJob?.affect.label ?? 'flowing',
-      handDepthScale: handScaleRef.current,
-      clockS: time,
-      idlePhase: reduceMotionRef.current ? 0 : time,
-    };
-
-    if (viewRef.current === '3d' && apiRef.current) {
-      apiRef.current.update(frame, options);
-    } else {
-      drawFallback(frame);
-    }
-
-    if (performance.now() - lastLabelRef.current > 90) {
-      lastLabelRef.current = performance.now();
+    const now = performance.now();
+    if (force || now - lastLabelRef.current > 90) {
+      lastLabelRef.current = now;
       if (timeLabelRef.current) {
-        timeLabelRef.current.textContent = activeJob || jobRef.current ? formatTimecode(time) : '0:00.00';
+        timeLabelRef.current.textContent = activeJob ? formatTimecode(time) : '0:00.00';
       }
       if (beatLabelRef.current && activeJob) {
         const label = `Tala ${talaPositionLabel(beat, activeJob.audio_analysis.tala_beats)}`;
@@ -258,7 +317,183 @@ export const StudioStage = forwardRef<StudioStageHandle, StudioStageProps>(funct
         }
       }
     }
-  }, [drawFallback]);
+    if (hudLabelRef.current && apiRef.current && isV2Api(apiRef.current) && (force || now - lastHudLabelRef.current > 240)) {
+      lastHudLabelRef.current = now;
+      const perf = apiRef.current.getPerfSnapshot();
+      const morphs = apiRef.current.getMorphInfluences();
+      const abd = Math.max(morphs.PSD_Axilla_Abduct_L ?? 0, morphs.PSD_Axilla_Abduct_R ?? 0);
+      const add = Math.max(morphs.PSD_Axilla_Adduct_L ?? 0, morphs.PSD_Axilla_Adduct_R ?? 0);
+      const rigTag =
+        apiRef.current.getActiveRigMode() === 'production-fallback-67'
+          ? 'Fallback67'
+          : `PSD ${abd.toFixed(2)}/${add.toFixed(2)}`;
+      hudLabelRef.current.textContent = `${perf.fpsEstimate.toFixed(0)} FPS · ${perf.drawCalls} DC · ${rigTag}`;
+    }
+  }, []);
+
+  const renderAt = useCallback(
+    (time: number, forceHud = false) => {
+      lastTimeRef.current = time;
+      const activeJob = jobRef.current;
+      const frame = activeJob
+        ? findFrameAtTime(activeJob.frames, time) ?? idleFrame()
+        : idleFrame();
+      lastFrameRef.current = frame;
+
+      const beat = activeJob ? beatAt(activeJob.audio_analysis.beats, time) : null;
+      const options = {
+        beatPulse: activeJob ? beatPulseAt(activeJob.audio_analysis.beats, time) : 0,
+        onsetPulse: activeJob ? onsetPulseAt(activeJob.audio_analysis.perc_onsets_s, time) : 0,
+        isSam: Boolean(beat?.is_sam),
+        beatEnergy: beat?.energy ?? 0.35,
+        affectLabel: activeJob?.affect?.label ?? 'flowing',
+        handDepthScale: handScaleRef.current,
+        clockS: time,
+        idlePhase: reduceMotionRef.current ? 0 : time,
+      };
+
+      const activeApi = apiRef.current;
+      if (viewRef.current === '3d' && activeApi) {
+        if (isV2Api(activeApi)) {
+          const fallback67 = activeApi.getActiveRigMode() === 'production-fallback-67';
+          const activePose = validationPoseRef.current;
+          const activeClip = clipBundleRef.current;
+          const clipId = activeClip?.clip_id ?? null;
+          if (activePose && !fallback67) {
+            const validationKey = `${activePose.source}:${activePose.frame}`;
+            if (lastValidationKeyRef.current !== validationKey) {
+              activeApi.clearValidationPose();
+              activeApi.setValidationPose(activePose.source, activePose.frame, extraPosesRef.current ?? null);
+              lastClipIdRef.current = null;
+              lastValidationKeyRef.current = validationKey;
+            }
+          } else if (activeClip && !fallback67) {
+            if (lastClipIdRef.current !== clipId || lastValidationKeyRef.current !== null) {
+              activeApi.clearValidationPose();
+              activeApi.setActiveClip(activeClip);
+              lastClipIdRef.current = clipId;
+              lastValidationKeyRef.current = null;
+            }
+            activeApi.setClipTime(time);
+          } else {
+            if (lastClipIdRef.current !== null || lastValidationKeyRef.current !== null) {
+              activeApi.clearValidationPose();
+              activeApi.setActiveClip(null);
+              lastClipIdRef.current = null;
+              lastValidationKeyRef.current = null;
+            }
+            activeApi.update(frame, options);
+          }
+        } else {
+          activeApi.update(frame, options);
+        }
+      } else {
+        drawFallback(frame);
+      }
+
+      flushHud(time, forceHud);
+    },
+    [drawFallback, flushHud],
+  );
+
+  const renderAtRef = useRef(renderAt);
+  renderAtRef.current = renderAt;
+
+  const initStageRig = useCallback(
+    async (opts?: { modelUrl?: string; disableFallback?: boolean; engineOverride?: 'legacy67' | 'v2-75' }): Promise<boolean> => {
+      const mount = mountRef.current;
+      if (!mount) return false;
+      const loadSeq = ++loadSeqRef.current;
+      const isSuperseded = () => !mountedRef.current || loadSeqRef.current !== loadSeq;
+      const targetEngine = opts?.engineOverride ?? desiredEngine;
+
+      activeEngineDisposeRef.current?.();
+      activeEngineDisposeRef.current = null;
+      apiRef.current = null;
+
+      setStatus('loading');
+      try {
+        const useV2 =
+          import.meta.env.VITE_NRITYA_CHARACTER_V2 === 'true' && targetEngine === 'v2-75';
+
+        if (!useV2) {
+          const legacyMod = await import('@/three/dancer3d');
+          if (isSuperseded()) return false;
+          const legacyApi = legacyMod.default;
+          activeEngineDisposeRef.current = () => legacyApi.dispose();
+          await legacyApi.load({ mount });
+          if (isSuperseded()) {
+            legacyApi.dispose();
+            return false;
+          }
+          if (!legacyApi.ready) {
+            throw new Error('The 3D character did not finish loading.');
+          }
+          apiRef.current = legacyApi;
+          setRigMode('legacy-67');
+          setStatus('ready');
+          setFallbackReason(null);
+          const rect = viewportRef.current?.getBoundingClientRect();
+          if (rect) legacyApi.resize(rect.width, rect.height);
+          const legacyFraming =
+            framingRef.current === 'upper' || framingRef.current === 'wide' ? framingRef.current : 'full';
+          legacyApi.setFraming(legacyFraming);
+          renderAtRef.current(lastTimeRef.current, true);
+          return true;
+        }
+
+        const v2Mod = await import('@/three/dancer3dV2');
+        if (isSuperseded()) return false;
+        const v2Api = v2Mod.default;
+        activeEngineDisposeRef.current = () => v2Api.dispose();
+        const result = await v2Api.load({
+          mount,
+          modelUrl: opts?.modelUrl,
+          disableFallback: opts?.disableFallback,
+          qualityProfile: qualityProfileRef.current,
+          onContextLost: () => {
+            if (!mountedRef.current) return;
+            setStatus('fallback');
+            setFallbackReason('WebGL context lost — showing recorded 2D joints.');
+            if (lastFrameRef.current) drawFallback(lastFrameRef.current);
+          },
+          onContextRestored: () => {
+            if (!mountedRef.current) return;
+            setStatus('ready');
+            setFallbackReason(null);
+            renderAtRef.current(lastTimeRef.current, true);
+          },
+        });
+        if (isSuperseded()) {
+          v2Api.dispose();
+          return false;
+        }
+        if (!v2Api.ready) {
+          throw new Error(result.fallbackReason ?? 'The 3D character did not finish loading.');
+        }
+        apiRef.current = v2Api;
+        setRigMode(result.activeRigMode);
+        setStatus('ready');
+        setFallbackReason(result.fallbackReason);
+        lastClipIdRef.current = null;
+        lastValidationKeyRef.current = null;
+        const rect = viewportRef.current?.getBoundingClientRect();
+        if (rect) v2Api.resize(rect.width, rect.height);
+        v2Api.setFraming(framingRef.current);
+        renderAtRef.current(lastTimeRef.current, true);
+        return true;
+      } catch (error) {
+        if (isSuperseded()) return false;
+        apiRef.current?.dispose();
+        apiRef.current = null;
+        setStatus('fallback');
+        setFallbackReason(error instanceof Error ? error.message : 'The 3D stage could not start.');
+        if (lastFrameRef.current) drawFallback(lastFrameRef.current);
+        return false;
+      }
+    },
+    [desiredEngine, drawFallback],
+  );
 
   const getCanvas = useCallback(() => {
     if (viewRef.current === '3d' && apiRef.current) {
@@ -269,49 +504,96 @@ export const StudioStage = forwardRef<StudioStageHandle, StudioStageProps>(funct
 
   useImperativeHandle(ref, () => ({ renderAt, getCanvas }), [getCanvas, renderAt]);
 
-  // Load the bundled rig once. A failed WebGL/GLB load falls back to recorded 2D joints.
   useEffect(() => {
-    let cancelled = false;
-    const mount = mountRef.current;
-    if (!mount) return;
+    renderAt(lastTimeRef.current, true);
+  }, [clipBundle, extraPoses, validationPose, renderAt]);
 
-    setStatus('loading');
+  useEffect(() => {
+    mountedRef.current = true;
+    void initStageRig();
 
-    (async () => {
-      try {
-        const module = await import('@/three/dancer3d');
-        if (cancelled) return;
-        const api = module.default;
-        await api.load({ mount });
-        if (cancelled) {
-          api.dispose();
-          return;
-        }
-        apiRef.current = api;
-        setStatus('ready');
-        setFallbackReason(null);
-        const rect = viewportRef.current?.getBoundingClientRect();
-        if (rect) api.resize(rect.width, rect.height);
-        api.setFraming(framingRef.current);
-        renderAt(lastTimeRef.current);
-      } catch (error) {
-        if (cancelled) return;
-        apiRef.current?.dispose();
-        apiRef.current = null;
-        setStatus('fallback');
-        setFallbackReason(error instanceof Error ? error.message : 'The 3D stage could not start.');
-        if (lastFrameRef.current) drawFallback(lastFrameRef.current);
-      }
-    })();
+    if (import.meta.env.VITE_NRITYA_CHARACTER_V2 === 'true' && import.meta.env.VITE_PHASE3G_DIAGNOSTICS === 'true') {
+      const win = window as Window & {
+        __NATYA_PHASE3G_LAB__?: Record<string, unknown>;
+      };
+      win.__NATYA_PHASE3G_LAB__ = {
+        get ready() {
+          return apiRef.current?.ready ?? false;
+        },
+        getActiveRigMode: () =>
+          apiRef.current && isV2Api(apiRef.current) ? apiRef.current.getActiveRigMode() : 'legacy-67',
+        getFallbackReason: () =>
+          apiRef.current && isV2Api(apiRef.current) ? apiRef.current.getFallbackReason() : fallbackReasonRef.current,
+        isContextLost: () =>
+          apiRef.current && isV2Api(apiRef.current) ? apiRef.current.isContextLost() : false,
+        inspectStructure: () =>
+          apiRef.current && isV2Api(apiRef.current) ? apiRef.current.inspectStructure() : null,
+        getPerfSnapshot: () =>
+          apiRef.current && isV2Api(apiRef.current) ? apiRef.current.getPerfSnapshot() : null,
+        getMorphInfluences: () =>
+          apiRef.current && isV2Api(apiRef.current) ? apiRef.current.getMorphInfluences() : {},
+        getSyncMetrics: () => getSyncMetricsRef.current?.() ?? null,
+        getPlaybackState: () => getPlaybackStateRef.current?.() ?? 'unknown',
+        clearClipCache: () => clearClipCache(),
+        clearPeakCache: () => clearPeakCache(),
+        reloadModel: async (modelUrl?: string, opts?: { disableFallback?: boolean }) => {
+          const ok = await initStageRig({ modelUrl, disableFallback: opts?.disableFallback });
+          const cur = apiRef.current;
+          return {
+            ok,
+            activeRigMode: cur && isV2Api(cur) ? cur.getActiveRigMode() : ok ? 'legacy-67' : '2d-canvas',
+            fallbackReason: cur && isV2Api(cur) ? cur.getFallbackReason() : null,
+          };
+        },
+        setClipTime: (timeS: number, snap = true) => {
+          lastTimeRef.current = timeS;
+          const cur = apiRef.current;
+          if (!cur) return;
+          if (isV2Api(cur) && cur.getActiveRigMode() !== 'production-fallback-67') {
+            cur.setClipTime(timeS, { snap });
+            flushHud(timeS, true);
+          } else {
+            renderAtRef.current(timeS, true);
+          }
+        },
+        setFraming: (mode: StageFraming) => {
+          onFramingChangeRef.current(mode);
+          const cur = apiRef.current;
+          if (!cur) return;
+          if (isV2Api(cur)) cur.setFraming(mode);
+          else cur.setFraming(mode === 'upper' || mode === 'wide' ? mode : 'full');
+        },
+        setQualityProfile: (profile: QualityProfile) => {
+          setQualityProfile(profile);
+          if (apiRef.current && isV2Api(apiRef.current)) apiRef.current.setQualityProfile(profile);
+        },
+        setSkeletonVisible: (visible: boolean) => {
+          setSkeletonVisible(visible);
+          if (apiRef.current && isV2Api(apiRef.current)) apiRef.current.setSkeletonVisible(visible);
+        },
+        setWireframe: (enabled: boolean) => {
+          setWireframe(enabled);
+          if (apiRef.current && isV2Api(apiRef.current)) apiRef.current.setWireframe(enabled);
+        },
+        selectClipById: async (clipId: string) => {
+          if (onSelectClipByIdRef.current) await onSelectClipByIdRef.current(clipId);
+        },
+        selectValidationPose: (pose: ValidationPoseSelection | null) => {
+          onSelectValidationPoseRef.current?.(pose);
+        },
+      };
+    }
 
     return () => {
-      cancelled = true;
+      mountedRef.current = false;
+      loadSeqRef.current += 1;
+      activeEngineDisposeRef.current?.();
+      activeEngineDisposeRef.current = null;
       apiRef.current?.dispose();
       apiRef.current = null;
     };
-  }, [drawFallback, renderAt]);
+  }, [desiredEngine, flushHud, initStageRig]);
 
-  // Keep renderer and fallback canvas in step with the panel.
   useEffect(() => {
     const viewport = viewportRef.current;
     if (!viewport) return;
@@ -326,9 +608,31 @@ export const StudioStage = forwardRef<StudioStageHandle, StudioStageProps>(funct
   }, [drawFallback]);
 
   useEffect(() => {
-    apiRef.current?.setFraming(framing);
-    renderAt(lastTimeRef.current);
-  }, [framing, renderAt]);
+    const cur = apiRef.current;
+    if (!cur) return;
+    if (isV2Api(cur)) cur.setFraming(framing);
+    else cur.setFraming(framing === 'upper' || framing === 'wide' ? framing : 'full');
+    if (viewRef.current === '2d' && lastFrameRef.current) {
+      drawFallback(lastFrameRef.current);
+    } else {
+      renderAt(lastTimeRef.current);
+    }
+  }, [drawFallback, framing, renderAt]);
+
+  useEffect(() => {
+    const cur = apiRef.current;
+    if (cur && isV2Api(cur)) cur.setSkeletonVisible(skeletonVisible);
+  }, [skeletonVisible]);
+
+  useEffect(() => {
+    const cur = apiRef.current;
+    if (cur && isV2Api(cur)) cur.setWireframe(wireframe);
+  }, [wireframe]);
+
+  useEffect(() => {
+    const cur = apiRef.current;
+    if (cur && isV2Api(cur)) cur.setQualityProfile(qualityProfile);
+  }, [qualityProfile]);
 
   useEffect(() => {
     apiRef.current?.resetHandContinuity();
@@ -363,6 +667,7 @@ export const StudioStage = forwardRef<StudioStageHandle, StudioStageProps>(funct
 
   const effectiveView = view === '3d' && status === 'ready' ? '3d' : '2d';
   const showFallbackNote = status === 'fallback';
+  const showV2Tools = V2_CHARACTER_ENABLED && effectiveView === '3d' && rigMode !== 'legacy-67';
   const canFullscreen = typeof document !== 'undefined' && Boolean(document.fullscreenEnabled);
 
   return (
@@ -388,9 +693,22 @@ export const StudioStage = forwardRef<StudioStageHandle, StudioStageProps>(funct
         <div className="stage__top">
           <div className="stage__chips">
             <span className="stage__chip">
-              {effectiveView === '3d' ? '3D stage' : 'Landmark view'}
+              {effectiveView === '2d'
+                ? 'Landmark view'
+                : V2_CHARACTER_ENABLED
+                  ? rigMode === 'phase3c2-75'
+                    ? 'Phase 3C.2 · 75 DEF bones'
+                    : rigMode === 'production-fallback-67'
+                      ? 'Fallback · 67-bone rig'
+                      : 'Live song · 67-bone rig'
+                  : '3D stage'}
             </span>
-            {!job && <span className="stage__chip stage__chip--quiet">Recorded resting pose</span>}
+            {V2_CHARACTER_ENABLED && validationPose && rigMode === 'phase3c2-75' && (
+              <span className="stage__chip stage__chip--accent">{validationPose.label}</span>
+            )}
+            {!job && !validationPose && (
+              <span className="stage__chip stage__chip--quiet">Recorded resting pose</span>
+            )}
           </div>
           <div className="stage__tools">
             <div className="stage-toggle" role="group" aria-label="Stage renderer">
@@ -417,13 +735,65 @@ export const StudioStage = forwardRef<StudioStageHandle, StudioStageProps>(funct
                 <span className="visually-hidden">Camera framing</span>
                 <select
                   value={framing}
-                  onChange={(event) => onFramingChange(event.target.value as 'full' | 'upper' | 'wide')}
+                  onChange={(event) => onFramingChange(event.target.value as StageFraming)}
                 >
                   <option value="full">Full body</option>
                   <option value="upper">Upper body</option>
                   <option value="wide">Wide stage</option>
+                  {showV2Tools && (
+                    <>
+                      <option value="shoulder">Shoulder PSD</option>
+                      <option value="hands">Hands &amp; mudras</option>
+                      <option value="feet">Feet &amp; contact</option>
+                    </>
+                  )}
                 </select>
               </label>
+            )}
+
+            {showV2Tools && (
+              <>
+                <button
+                  type="button"
+                  className={`stage__icon${skeletonVisible ? ' is-active' : ''}`}
+                  aria-pressed={skeletonVisible}
+                  aria-label="Toggle 75-bone skeleton helper"
+                  title="Toggle 75-bone skeleton"
+                  onClick={() => setSkeletonVisible((v) => !v)}
+                >
+                  <Eye size={15} aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  className={`stage__icon${wireframe ? ' is-active' : ''}`}
+                  aria-pressed={wireframe}
+                  aria-label="Toggle wireframe mesh"
+                  title="Toggle wireframe"
+                  onClick={() => setWireframe((v) => !v)}
+                >
+                  <Grid3x3 size={15} aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  className={`stage__icon stage__icon--text${qualityProfile === 'low' ? ' is-active' : ''}`}
+                  aria-pressed={qualityProfile === 'low'}
+                  title="Switch quality profile (High vs Low)"
+                  onClick={() => setQualityProfile((p) => (p === 'high' ? 'low' : 'high'))}
+                >
+                  {qualityProfile === 'low' ? 'LOW' : 'HQ'}
+                </button>
+                <button
+                  type="button"
+                  className="stage__icon"
+                  aria-label="Reset camera orbit"
+                  title="Reset camera orbit"
+                  onClick={() => {
+                    if (apiRef.current && isV2Api(apiRef.current)) apiRef.current.resetOrbit();
+                  }}
+                >
+                  <RotateCcw size={15} aria-hidden="true" />
+                </button>
+              </>
             )}
 
             {canFullscreen && (
@@ -451,23 +821,68 @@ export const StudioStage = forwardRef<StudioStageHandle, StudioStageProps>(funct
         <div className="stage__bottom">
           <div className="stage__now">
             <span className="stage__adavu">
-              {!job
-                ? 'Resting pose'
-                : activeSegment
-                  ? prettyAdavu(activeSegment.adavu)
-                  : 'Between phrases'}
+              {V2_CHARACTER_ENABLED && validationPose
+                ? validationPose.label
+                : !job
+                  ? 'Resting pose'
+                  : activeSegment
+                    ? prettyAdavu(activeSegment.adavu)
+                    : 'Between phrases'}
             </span>
             <span className="stage__beat" ref={beatLabelRef}>
-              {job ? 'Tala —' : 'Awaiting a recording'}
+              {V2_CHARACTER_ENABLED && validationPose
+                ? 'Validation pose'
+                : job
+                  ? 'Tala —'
+                  : 'Awaiting a recording'}
             </span>
           </div>
-          <span className="stage__time" ref={timeLabelRef}>0:00.00</span>
+          {V2_CHARACTER_ENABLED ? (
+            <div className="stage__telemetry">
+              <span className="stage__hud" ref={hudLabelRef}>Ready</span>
+              <span className="stage__time" ref={timeLabelRef}>0:00.00</span>
+            </div>
+          ) : (
+            <span className="stage__time" ref={timeLabelRef}>0:00.00</span>
+          )}
         </div>
 
-        {showFallbackNote && (
+        {rigMode === 'production-fallback-67' && effectiveView === '3d' && fallbackReason && (
           <p className="stage__notice" role="status">
             <Info size={14} aria-hidden="true" />
-            3D unavailable in this browser. Showing the recorded joints in 2D.
+            <span>
+              75-bone character unavailable: {fallbackReason}. Showing the 67-bone fallback rig.
+            </span>
+            <button
+              type="button"
+              className="stage__notice-btn"
+              onClick={() => void initStageRig()}
+            >
+              Retry Phase 3C.2
+            </button>
+          </p>
+        )}
+        {isLiveSongForLegacy && effectiveView === '3d' && rigMode === 'legacy-67' && (
+          <p className="stage__notice" role="status">
+            <Info size={14} aria-hidden="true" />
+            Live generated choreography uses the verified 67-bone renderer.
+          </p>
+        )}
+        {showFallbackNote && (
+          <p className="stage__notice" role="status" title={fallbackReason ?? undefined}>
+            <Info size={14} aria-hidden="true" />
+            <span>
+              {fallbackReason
+                ? `3D unavailable (${fallbackReason}). Showing the recorded joints in 2D.`
+                : '3D unavailable in this browser. Showing the recorded joints in 2D.'}
+            </span>
+            <button
+              type="button"
+              className="stage__notice-btn"
+              onClick={() => void initStageRig()}
+            >
+              Retry 3D
+            </button>
           </p>
         )}
         {fullscreenError && (
@@ -483,4 +898,4 @@ export const StudioStage = forwardRef<StudioStageHandle, StudioStageProps>(funct
       </p>
     </div>
   );
-});
+}));

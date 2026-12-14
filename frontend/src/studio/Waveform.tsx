@@ -1,4 +1,4 @@
-import { forwardRef, useEffect, useImperativeHandle, useRef } from 'react';
+import { memo, forwardRef, useEffect, useImperativeHandle, useRef } from 'react';
 import { clamp, formatTime } from '@/lib/format';
 import type { Beat, PhraseSegment } from '@/lib/types';
 
@@ -92,7 +92,8 @@ function drawWaveform(
   }
 }
 
-export const Waveform = forwardRef<WaveformHandle, WaveformProps>(function Waveform(
+export const Waveform = memo(
+  forwardRef<WaveformHandle, WaveformProps>(function Waveform(
   { peaks, duration, beats, segments, status, onSeek },
   ref,
 ) {
@@ -207,4 +208,4 @@ export const Waveform = forwardRef<WaveformHandle, WaveformProps>(function Wavef
       </div>
     </div>
   );
-});
+}));

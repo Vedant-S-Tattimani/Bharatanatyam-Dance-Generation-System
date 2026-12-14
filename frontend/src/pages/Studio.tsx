@@ -27,7 +27,7 @@ import {
   getJob,
   sourceMediaUrl,
 } from '@/lib/api';
-import { computePeaks, decodeAudioFile, decodeAudioUrl, trimAudioFile } from '@/lib/audio';
+import { decodeAudioFile, loadAudioPeaksUrl, trimAudioFile } from '@/lib/audio';
 import { errorMessage, formatBytes, formatTime, titleCase } from '@/lib/format';
 import type { ChoreographyJob, DemoInfo, StudioSettings } from '@/lib/types';
 import { DEFAULT_SETTINGS } from '@/lib/types';
@@ -48,11 +48,39 @@ import { Transport } from '@/studio/Transport';
 import { UploadCard, validateAudioFile } from '@/studio/UploadCard';
 import { useAudioPlayer } from '@/studio/useAudioPlayer';
 import { Waveform, type WaveformHandle } from '@/studio/Waveform';
+import {
+  clipToChoreographyJob,
+  loadClipBundle,
+  loadClipManifest,
+  loadExtraPoses,
+  type ClipBundle,
+  type ClipManifestEntry,
+  type ExtraPosesBundle,
+} from '@/three/clipLoader';
+import type { StageFraming, ValidationPoseSelection } from '@/three/dancer3dV2';
 
 type View = '3d' | '2d';
-type Framing = 'full' | 'upper' | 'wide';
+type Framing = StageFraming;
 type DetailTab = 'phrases' | 'recording' | 'engine';
 type WaveformStatus = 'idle' | 'loading' | 'ready' | 'error';
+
+/** Phase 3G gate. Defaults to false; the 75-bone engine only loads when explicitly enabled. */
+const V2_CHARACTER_ENABLED = import.meta.env.VITE_NRITYA_CHARACTER_V2 === 'true';
+
+const VALIDATION_POSE_OPTIONS: ReadonlyArray<{ id: string; pose: ValidationPoseSelection }> = [
+  { id: 'L01', pose: { source: 'extra', frame: 0, label: 'Neutral Standing (L01)' } },
+  { id: 'U01', pose: { source: 'embedded', frame: 0, label: 'Neutral A-Pose (U01)' } },
+  { id: 'U04', pose: { source: 'embedded', frame: 1, label: 'Shoulder 140° PSD (U04)' } },
+  { id: 'U09', pose: { source: 'embedded', frame: 2, label: 'Pataka Mudra (U09)' } },
+  { id: 'U10', pose: { source: 'embedded', frame: 3, label: 'Tripataka Mudra (U10)' } },
+  { id: 'U11', pose: { source: 'embedded', frame: 4, label: 'Anjali Clasp PSD (U11)' } },
+  { id: 'L02', pose: { source: 'embedded', frame: 5, label: 'Araimandi (L02)' } },
+  { id: 'L03', pose: { source: 'embedded', frame: 8, label: 'Deep Araimandi (L03)' } },
+  { id: 'L05', pose: { source: 'embedded', frame: 6, label: 'Demi-Pointe (L05)' } },
+  { id: 'L07', pose: { source: 'embedded', frame: 7, label: 'Single-Leg Stance (L07)' } },
+  { id: 'L09', pose: { source: 'extra', frame: 1, label: 'Jump Takeoff (L09)' } },
+  { id: 'L10', pose: { source: 'embedded', frame: 11, label: 'Jump Landing (L10)' } },
+];
 
 export default function Studio() {
   const engine = useEngine();
@@ -91,6 +119,18 @@ export default function Studio() {
   const loadTokenRef = useRef(0);
   const bootedRef = useRef(false);
   const startedAtRef = useRef(0);
+  const clipAbortRef = useRef<AbortController | null>(null);
+  const clipTokenRef = useRef(0);
+  const lastRequestedClipIdRef = useRef<string | null>(null);
+  const clipLoopBootstrappedRef = useRef(false);
+
+  const [clipManifest, setClipManifest] = useState<ClipManifestEntry[]>([]);
+  const [activeClipBundle, setActiveClipBundle] = useState<ClipBundle | null>(null);
+  const [clipLoading, setClipLoading] = useState(false);
+  const [clipError, setClipError] = useState<string | null>(null);
+  const [manifestError, setManifestError] = useState<string | null>(null);
+  const [extraPoses, setExtraPoses] = useState<ExtraPosesBundle | null>(null);
+  const [validationPose, setValidationPose] = useState<ValidationPoseSelection | null>(null);
 
   const handleFrame = useCallback((time: number) => {
     stageRef.current?.renderAt(time);
@@ -99,9 +139,23 @@ export default function Studio() {
 
   const player = useAudioPlayer({
     fallbackDuration: job?.duration_s ?? 0,
+    initialLoop: false,
     onFrame: handleFrame,
   });
-  const { audioRef, setSource, play: playAudio, pause: pauseAudio, seek, skip, toggle, setVolume, setMuted } = player;
+  const {
+    audioRef,
+    setSource,
+    play: playAudio,
+    pause: pauseAudio,
+    seek,
+    skip,
+    toggle,
+    setVolume,
+    setMuted,
+    setLoop,
+    setPlaybackRate,
+    retryAudio,
+  } = player;
 
   const segments = useMemo(() => (job ? buildSegments(job) : []), [job]);
   const currentIndex = segmentIndexAt(segments, player.currentTime);
@@ -125,9 +179,9 @@ export default function Studio() {
     setWaveformStatus('loading');
     setPeaks(null);
     try {
-      const buffer = await decodeAudioUrl(url, controller.signal);
+      const nextPeaks = await loadAudioPeaksUrl(url, controller.signal);
       if (controller.signal.aborted) return;
-      setPeaks(computePeaks(buffer));
+      setPeaks(nextPeaks);
       setWaveformStatus('ready');
     } catch {
       if (controller.signal.aborted) return;
@@ -155,28 +209,46 @@ export default function Studio() {
   }, []);
 
   const applyJob = useCallback(
-    (nextJob: ChoreographyJob) => {
+    (nextJob: ChoreographyJob, options?: { clipBundle?: ClipBundle | null; customAudioUrl?: string | null; skipUrlParam?: boolean }) => {
       recorderRef.current?.stop(true);
       recorderRef.current = null;
       setRecording(false);
       closeExportedVideo();
       pauseAudio();
+      setValidationPose(null);
+      setActiveClipBundle(options?.clipBundle ?? null);
+      if (!options?.clipBundle) setLoop(false);
       setJob(nextJob);
       setPhase('ready');
       setError(null);
       setUploadOpen(false);
       setUploadProgress(0);
       const url =
-        nextJob.source_available === false ? null : sourceMediaUrl(nextJob.job_id);
+        options?.customAudioUrl !== undefined
+          ? options.customAudioUrl
+          : nextJob.source_available === false
+            ? null
+            : sourceMediaUrl(nextJob.job_id);
       setSource(url);
-      setSearchParams(
-        (previous) => {
-          const next = new URLSearchParams(previous);
-          next.set('job', nextJob.job_id);
-          return next;
-        },
-        { replace: true },
-      );
+      if (options?.skipUrlParam) {
+        setSearchParams(
+          (previous) => {
+            const next = new URLSearchParams(previous);
+            next.delete('job');
+            return next;
+          },
+          { replace: true },
+        );
+      } else {
+        setSearchParams(
+          (previous) => {
+            const next = new URLSearchParams(previous);
+            next.set('job', nextJob.job_id);
+            return next;
+          },
+          { replace: true },
+        );
+      }
       if (url) {
         void loadWaveform(url);
       } else {
@@ -184,7 +256,7 @@ export default function Studio() {
         setWaveformStatus('error');
       }
     },
-    [closeExportedVideo, loadWaveform, pauseAudio, setSearchParams, setSource],
+    [closeExportedVideo, loadWaveform, pauseAudio, setLoop, setSearchParams, setSource],
   );
 
   const loadJob = useCallback(
@@ -206,6 +278,65 @@ export default function Studio() {
     },
     [applyJob, job, pauseAudio],
   );
+
+  const selectPhase3C2Clip = useCallback(
+    async (clipId: string, entriesOverride?: ClipManifestEntry[], bypassCache = false) => {
+      const list = entriesOverride ?? clipManifest;
+      const entry = list.find((item) => item.clip_id === clipId);
+      if (!entry) return;
+      clipAbortRef.current?.abort();
+      const controller = new AbortController();
+      clipAbortRef.current = controller;
+      const token = clipTokenRef.current + 1;
+      clipTokenRef.current = token;
+      lastRequestedClipIdRef.current = clipId;
+      setClipLoading(true);
+      setClipError(null);
+      pauseAudio();
+      try {
+        setError(null);
+        const bundle = await loadClipBundle(entry.url, {
+          signal: controller.signal,
+          bypassCache,
+        });
+        if (clipTokenRef.current !== token || controller.signal.aborted) return;
+        const clipJob = clipToChoreographyJob(bundle);
+        if (!clipLoopBootstrappedRef.current) {
+          clipLoopBootstrappedRef.current = true;
+          setLoop(true);
+        }
+        applyJob(clipJob, {
+          clipBundle: bundle,
+          customAudioUrl: bundle.audio_url ?? null,
+          skipUrlParam: true,
+        });
+      } catch (cause) {
+        if (clipTokenRef.current !== token || controller.signal.aborted) return;
+        if (cause instanceof Error && cause.name === 'AbortError') return;
+        setClipError(`Failed to load clip "${entry.title}": ${errorMessage(cause)}`);
+      } finally {
+        if (clipTokenRef.current === token) setClipLoading(false);
+      }
+    },
+    [applyJob, clipManifest, pauseAudio, setLoop],
+  );
+
+  const loadManifestAndDefaultClip = useCallback(async () => {
+    try {
+      setManifestError(null);
+      const manifest = await loadClipManifest();
+      setClipManifest(manifest.clips);
+      if (manifest.extra_poses_url) {
+        void loadExtraPoses(manifest.extra_poses_url).then(setExtraPoses).catch(() => {});
+      }
+      const first = manifest.clips[0];
+      if (first) {
+        await selectPhase3C2Clip(first.clip_id, manifest.clips);
+      }
+    } catch (cause) {
+      setManifestError(`Failed to load clip manifest: ${errorMessage(cause)}`);
+    }
+  }, [selectPhase3C2Clip]);
 
   const acceptFile = useCallback(
     (nextFile: File) => {
@@ -311,8 +442,12 @@ export default function Studio() {
     if (bootedRef.current) return;
     bootedRef.current = true;
     const parameter = searchParams.get('job');
-    if (parameter) void loadJob(parameter);
-  }, [loadJob, searchParams]);
+    if (parameter) {
+      void loadJob(parameter);
+      return;
+    }
+    if (V2_CHARACTER_ENABLED) void loadManifestAndDefaultClip();
+  }, [loadJob, loadManifestAndDefaultClip, searchParams]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -465,17 +600,48 @@ export default function Studio() {
     />
   );
 
+  const handleSelectClipById = useCallback(
+    (clipId: string) => selectPhase3C2Clip(clipId),
+    [selectPhase3C2Clip],
+  );
+
+  const handleSelectValidationPose = useCallback(
+    (nextPose: ValidationPoseSelection | null) => {
+      if (nextPose) pauseAudio();
+      setValidationPose(nextPose);
+    },
+    [pauseAudio],
+  );
+
+  const playbackState = useMemo(() => {
+    if (busy || clipLoading) return 'loading';
+    if (player.error) return 'audio-error';
+    if (player.playing) return 'playing';
+    if (player.completed) return 'completed';
+    if (job) return 'ready';
+    return 'idle';
+  }, [busy, clipLoading, job, player.completed, player.error, player.playing]);
+
+  const getPlaybackState = useCallback(() => playbackState, [playbackState]);
+
   const stage = (
     <div className="studio-stage-frame">
       <StudioStage
         ref={stageRef}
         job={job}
+        clipBundle={activeClipBundle}
+        extraPoses={extraPoses}
+        validationPose={validationPose}
         view={view}
         onViewChange={setView}
         framing={framing}
         onFramingChange={setFraming}
         handDepthScale={handDepthScale}
         activeSegment={activeSegment}
+        onSelectClipById={handleSelectClipById}
+        onSelectValidationPose={handleSelectValidationPose}
+        getSyncMetrics={player.getSyncMetrics}
+        getPlaybackState={getPlaybackState}
       />
       {busy && (
         <div className="stage-progress" role="status" aria-live="polite">
@@ -517,16 +683,42 @@ export default function Studio() {
     </div>
   );
 
-  const errorBanner =
-    error && !uploadOpen && job ? (
-      <div className="studio-alert" role="alert">
-        <CircleExclamationPoint size={16} aria-hidden="true" />
-        <p>{error}</p>
-        <button type="button" className="studio-alert__close" onClick={() => setError(null)} aria-label="Dismiss error">
-          <X size={15} aria-hidden="true" />
+  const activeBannerError = manifestError ?? clipError ?? (!uploadOpen && job ? error : null);
+  const errorBanner = activeBannerError ? (
+    <div className="studio-alert" role="alert">
+      <CircleExclamationPoint size={16} aria-hidden="true" />
+      <p>{activeBannerError}</p>
+      {manifestError ? (
+        <button
+          type="button"
+          className="studio-inline-retry"
+          onClick={() => void loadManifestAndDefaultClip()}
+        >
+          Retry manifest
         </button>
-      </div>
-    ) : null;
+      ) : clipError && lastRequestedClipIdRef.current ? (
+        <button
+          type="button"
+          className="studio-inline-retry"
+          onClick={() => void selectPhase3C2Clip(lastRequestedClipIdRef.current!, undefined, true)}
+        >
+          Retry clip
+        </button>
+      ) : null}
+      <button
+        type="button"
+        className="studio-alert__close"
+        onClick={() => {
+          setManifestError(null);
+          setClipError(null);
+          setError(null);
+        }}
+        aria-label="Dismiss error"
+      >
+        <X size={15} aria-hidden="true" />
+      </button>
+    </div>
+  ) : null;
 
   const transport = (
     <Transport
@@ -582,8 +774,89 @@ export default function Studio() {
             <StatusDot tone={engine.loading ? 'pending' : engine.online ? 'online' : 'offline'} />
             {engine.loading ? 'Connecting' : engine.online ? 'Engine online' : 'Engine offline'}
           </span>
-          <span className="studio-bar__preview">Research preview</span>
+          <span
+            className="studio-bar__preview"
+            data-playback-state={V2_CHARACTER_ENABLED ? playbackState : undefined}
+          >
+            {V2_CHARACTER_ENABLED ? `Phase 3C.2 · ${playbackState}` : 'Research preview'}
+          </span>
         </div>
+        {V2_CHARACTER_ENABLED && (
+          <div className="studio-bar__sequence-bar" role="group" aria-label="Phase 3C.2 sequences and poses">
+            {clipManifest.map((clip) => (
+              <button
+                key={clip.clip_id}
+                type="button"
+                className={`studio-seq-pill${activeClipBundle?.clip_id === clip.clip_id && !validationPose ? ' is-active' : ''}`}
+                aria-pressed={activeClipBundle?.clip_id === clip.clip_id && !validationPose}
+                onClick={() => void selectPhase3C2Clip(clip.clip_id)}
+                disabled={clipLoading}
+              >
+                {clip.title}
+              </button>
+            ))}
+            {clipManifest.length > 0 && (
+              <>
+                <select
+                  className="studio-pose-select"
+                  aria-label="Inspect validation pose"
+                  value={validationPose ? `${validationPose.source}:${validationPose.frame}` : ''}
+                  onChange={(event) => {
+                    const value = event.target.value;
+                    if (!value) {
+                      setValidationPose(null);
+                      return;
+                    }
+                    const match = VALIDATION_POSE_OPTIONS.find(
+                      (option) => `${option.pose.source}:${option.pose.frame}` === value,
+                    );
+                    if (match) {
+                      pauseAudio();
+                      setValidationPose(match.pose);
+                    }
+                  }}
+                >
+                  <option value="">Clip playback</option>
+                  {VALIDATION_POSE_OPTIONS.map((option) => (
+                    <option key={option.id} value={`${option.pose.source}:${option.pose.frame}`}>
+                      Pose: {option.pose.label}
+                    </option>
+                  ))}
+                </select>
+                {activeClipBundle && (
+                  <>
+                    <button
+                      type="button"
+                      className={`studio-seq-pill${player.playbackRate !== 1 ? ' is-active' : ''}`}
+                      title="Cycle playback speed (0.5x, 1x, 1.5x)"
+                      onClick={() => {
+                        const next =
+                          player.playbackRate === 1 ? 0.5 : player.playbackRate === 0.5 ? 1.5 : 1;
+                        setPlaybackRate(next);
+                      }}
+                    >
+                      {player.playbackRate}x
+                    </button>
+                    <button
+                      type="button"
+                      className={`studio-seq-pill${player.loop ? ' is-active' : ''}`}
+                      aria-pressed={player.loop}
+                      onClick={() => setLoop(!player.loop)}
+                    >
+                      Loop
+                    </button>
+                  </>
+                )}
+              </>
+            )}
+            {clipLoading && <span className="studio-bar__clip-note">Loading sequence…</span>}
+            {(clipError ?? manifestError) && (
+              <span className="studio-bar__clip-note studio-bar__clip-note--error" role="status">
+                {clipError ?? manifestError}
+              </span>
+            )}
+          </div>
+        )}
         <div className="studio-bar__actions">
           {job && (
             <button
@@ -758,7 +1031,11 @@ export default function Studio() {
               </div>
               {player.error && (
                 <p className="studio-inline-alert" role="alert">
-                  <Info size={14} aria-hidden="true" /> {player.error}
+                  <Info size={14} aria-hidden="true" />
+                  <span>{player.error}</span>
+                  <button type="button" className="studio-inline-retry" onClick={retryAudio}>
+                    Retry audio
+                  </button>
                 </p>
               )}
             </>
@@ -808,7 +1085,11 @@ export default function Studio() {
                 )}
                 {player.error && (
                   <p className="studio-inline-alert" role="alert">
-                    <Info size={14} aria-hidden="true" /> {player.error}
+                    <Info size={14} aria-hidden="true" />
+                    <span>{player.error}</span>
+                    <button type="button" className="studio-inline-retry" onClick={retryAudio}>
+                      Retry audio
+                    </button>
                   </p>
                 )}
               </>
