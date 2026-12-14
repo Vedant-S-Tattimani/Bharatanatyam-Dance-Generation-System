@@ -86,9 +86,12 @@ def test_motion_refiner_refine_sequence_end_to_end():
         beat_times_s=[0.0, 0.5, 1.0, 1.5],
         song_bpm=120.0,
         beat_energies=[0.5, 0.6, 0.8, 0.7],
+        sam_times_s=[0.0, 1.5],
+        cadence_times_s=[1.5],
     )
     assert info["applied"] is True
     assert info["refined_frames"] == 40
     assert frames[0]["left_hand_rel"] is None
+    assert np.allclose(np.asarray(frames[0]["pose_world"])[27:33], 0.0)
 
 

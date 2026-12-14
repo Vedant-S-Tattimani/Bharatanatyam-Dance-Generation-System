@@ -1,6 +1,6 @@
 # Backend API Field & Contract Changes (for `frontend/`)
 
-Last updated: Phase 4 default auto-rigged FBX/WebGL stage (`backend/app/main.py`, `backend/tests/test_catalogue_planner_api.py`, `frontend/index.html`, `frontend/assets/app.js`, `frontend/assets/dancer3d.js`, `frontend/assets/portfolio.css`)
+Last updated: Phase 5 – hand-depth calibration, rebuild/render hardening, and complete studio redesign (`backend/app/main.py`, `backend/app/motion/extractor.py`, `backend/tests/test_catalogue_planner_api.py`, `frontend/index.html`, `frontend/assets/styles.css`, `frontend/assets/app.js`, `frontend/assets/dancer3d.js`, `frontend/assets/fonts/`, `frontend/assets/portfolio.css` stub)
 
 ---
 
@@ -29,7 +29,7 @@ Last updated: Phase 4 default auto-rigged FBX/WebGL stage (`backend/app/main.py`
     - `POST /api/choreography/generate` results include top-level `affect` and `affect_timeline[]` (`time_s`, `target_energy`, `adavu`). Planner selection uses a bounded `ADAVU_ENERGY` bias; this is a transparent heuristic, not learned choreography.
 10. **Retained source media and MP4 export (`NEW`)**
     - Uploaded bytes are retained at `data/jobs/{job_id}/source.*`. `POST /api/choreography/{job_id}/render` renders `preview.mp4`; `GET /api/media/{job_id}/source` and `GET /api/media/{job_id}/preview.mp4` expose the files.
-    - `render` accepts `max_seconds`, `width`, `height` and returns `video_url` plus `duration_s`. The browser exports the first `45` seconds at `960x540`; the endpoint defaults to `60` seconds at `960x540`.
+    - `render` accepts `max_seconds`, `width`, `height` and returns `video_url` plus `duration_s`. The browser exports the first `45` seconds at `960x540`; the endpoint defaults to `max_seconds=0`, which renders the full available duration.
 11. **`source_available` (`NEW`)**
     - `GET /api/choreography/{job_id}` and every item from `GET /api/jobs` report whether retained `source.*` media exists. Clients should use this field instead of probing `/api/media/{job_id}/source` and logging a 404 for older JSON-only jobs.
 12. **Local demo endpoints (`NEW`)**
@@ -54,6 +54,18 @@ Last updated: Phase 4 default auto-rigged FBX/WebGL stage (`backend/app/main.py`
     - `GET /api/reference-model` reports availability of the local derived atlas and its grid metadata, plus `rigged` and a nested `rig` descriptor (URL, file name, retarget manifest) when the auto-rigged GLB is present.
     - `GET /api/reference-model/atlas` serves the fixed PNG bytes or returns HTTP `404` when absent. `GET /api/reference-model/glb` serves the auto-rigged skinned GLB bytes or returns HTTP `404` when absent.
     - `GET /api/health` adds `reference_model`. The frontend draws atlas frame `0` as a labelled static inset with a toggle and, when the rig assets exist, drives the skinned sculpt from recorded `pose_world` directions in WebGL. The rig is approximate and does not synthesize hand landmarks. Generation is unchanged when artifacts are missing.
+21. **Rebuild/CORS hardening (`NEW`)**
+    - `POST /api/catalogue/rebuild` now requires a loopback client unless `NRITYA_ADMIN_TOKEN` is set; when set, the same token must be sent in the `X-Admin-Token` header. The rebuild is serialized behind a process-wide lock.
+    - CORS origins are limited to `http://127.0.0.1:8000` and `http://localhost:8000` by default; override with the comma-separated `NRITYA_CORS_ORIGINS` environment variable.
+    - `POST /api/choreography/{job_id}/render` bounds `max_seconds` to `0..600` (`0` = full duration), `width` to `160..1920`, and `height` to `90..1080`.
+22. **Hand-depth calibration on the 3D stage (`frontend` + extractor, no API shape change)**
+    - MediaPipe image-landmark hand `z` is noisy and, in jobs extracted before this fix, was inflated ~5-7x because per-crop depth was normalized by the full frame width. The extractor now rescales crop `z` by `crop_width / frame_width` so future jobs store depth in the same full-frame units as `x`.
+    - The 3D rig estimates one depth scale per job (`estimateHandDepthScale` in `app.js`) so the hand's depth extent never exceeds its in-plane extent, then clamps it. Legacy jobs land near the low clamp (~0.2); corrected jobs land near 1.0, so depth is never double-damped. X/Y landmarks are untouched and no finger pose is invented; the 2D overlay only uses X/Y.
+23. **Complete studio redesign on a single design system (no API shape change)**
+    - `frontend/index.html` and `frontend/assets/styles.css` now implement a Suno-derived dark studio system: warm near-black canvas, Newsreader display type, Manrope UI type, a stage-gold accent, hairline-bordered surfaces, and pill actions. The Canvas fallback stage was retinted to the same warm palette. `frontend/assets/portfolio.css` is now an empty deprecation stub; only `styles.css` is linked.
+    - Fonts are self-hosted WOFF2 files under `frontend/assets/fonts/` with their OFL licenses. No Google Fonts or other runtime font request is made.
+    - All `97` pre-existing IDs and all `85` `$()` hooks used by `app.js` are preserved; `hero-title` was added only for `aria-labelledby`. Recent-session rows are now real `<button>` elements, and the beat track / adavu chip cloud carry explicit `img` / `group` roles so their accessible names are valid.
+    - `scripts/validate_renderer.js` now also asserts the single-stylesheet link, absence of `portfolio.css`, core stage/health IDs, local `@font-face`, the accent token, and reduced-motion handling.
 
 ---
 
@@ -288,7 +300,7 @@ Returns `{ available, filename, stem, description }` for the optional local `dat
 Returns the demo MP3 bytes (`audio/mpeg`), or HTTP `404` when no demo file exists. The browser fetches this as a Blob and uploads it with filename `demo.mp3`.
 
 ### `POST /api/choreography/{job_id}/render`
-Query parameters: `max_seconds: float = 60.0`, `width: int = 960`, `height: int = 540`. Requires retained source media; otherwise HTTP `404`. Returns:
+Query parameters: `max_seconds: float = 0.0` (`0` renders the full available duration; bounded to `0..600`), `width: int = 960` (`160..1920`), `height: int = 540` (`90..1080`). Requires retained source media; otherwise HTTP `404`. Returns:
 ```json
 {
   "job_id": "string",

@@ -8,6 +8,36 @@ const Z_AXIS = new THREE.Vector3(0, 0, 1);
 const FOOT_INDICES = [27, 28, 29, 30, 31, 32];
 const HUMAN_GLB_URL = '/assets/nritya_human_dancer.glb';
 
+// MediaPipe image-landmark hand depth is noisy and, in jobs extracted before the
+// crop-vs-frame z conversion was corrected, inflated ~5-7x relative to the in-plane
+// X/Y axes. Rather than a blind constant, the stage estimates one depth scale per job
+// (see estimateHandDepthScale in app.js) so depth can never dominate the pose; the rig
+// still consumes only recorded landmarks. X/Y are never altered and no pose is invented.
+const HAND_DEPTH_LIMIT = 0.35;
+const HAND_DEPTH_SCALE_MIN = 0.05;
+const HAND_DEPTH_SCALE_MAX = 1.0;
+
+// Per-frame fallback when no job-level scale is supplied (e.g. the idle pose): make
+// the depth extent no larger than the wider in-plane extent.
+function fallbackHandDepthScale(relLandmarks) {
+  let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity, minZ = Infinity, maxZ = -Infinity;
+  for (const p of relLandmarks) {
+    const x = Number(p[0]) || 0;
+    const y = Number(p[1]) || 0;
+    const z = Number(p[2]) || 0;
+    if (x < minX) minX = x;
+    if (x > maxX) maxX = x;
+    if (y < minY) minY = y;
+    if (y > maxY) maxY = y;
+    if (z < minZ) minZ = z;
+    if (z > maxZ) maxZ = z;
+  }
+  const xy = Math.max(maxX - minX, maxY - minY);
+  const z = maxZ - minZ;
+  if (!(xy > 1e-4) || !(z > 1e-4)) return 1;
+  return clamp(xy / z, HAND_DEPTH_SCALE_MIN, HAND_DEPTH_SCALE_MAX);
+}
+
 const REST_POS = {
   hips: new THREE.Vector3(0.0, 0.870, 0.0),
   spine: new THREE.Vector3(0.0, 1.000, 0.005),
@@ -99,6 +129,21 @@ let prevFootRY = 0;
 let stampPulseL = 0;
 let stampPulseR = 0;
 let lastFrameTime = 0;
+// Palm-facing normal is ambiguous from 2D landmarks, so keep it continuous with
+// the previous frame (starting from the palm-forward rest normal) instead of
+// letting the cross-product sign flip and spin the wrist 180 degrees.
+const prevHandNorm = {
+  L: new THREE.Vector3(0, 0, 1),
+  R: new THREE.Vector3(0, 0, 1),
+};
+const prevHandNormValid = { L: false, R: false };
+
+// Re-anchor palm-normal continuity on the next hand frame (e.g. when a new job loads),
+// so a new clip cannot inherit the previous clip's facing and end up rolled 180 degrees.
+function resetHandContinuity() {
+  prevHandNormValid.L = false;
+  prevHandNormValid.R = false;
+}
 const footLock = {
   L: { locked: false, x: 0.095, z: -0.010 },
   R: { locked: false, x: -0.095, z: -0.010 },
@@ -333,7 +378,7 @@ function extractPoints(frame) {
   return { pts, hipCenter, chest, kneeCenter, neckTop, shiftX, jumpY: smoothedJumpY };
 }
 
-function updateHandRigBones(bones, sideTag, wristPos, indexPos, pinkyPos, relLandmarks) {
+function updateHandRigBones(bones, sideTag, wristPos, indexPos, pinkyPos, relLandmarks, handDepthScale) {
   const handBone = bones[`hand_${sideTag}`];
   const forearmBone = bones[`forearm_${sideTag}`];
   if (!handBone || !forearmBone) return;
@@ -341,10 +386,14 @@ function updateHandRigBones(bones, sideTag, wristPos, indexPos, pinkyPos, relLan
   const restHandDir = REST_BASIS[`forearm${sideTag}`].axis;
 
   if (Array.isArray(relLandmarks) && relLandmarks.length >= 21) {
+    const jobScale = Number(handDepthScale);
+    const depthScale = Number.isFinite(jobScale) && jobScale > 0
+      ? clamp(jobScale, HAND_DEPTH_SCALE_MIN, HAND_DEPTH_SCALE_MAX)
+      : fallbackHandDepthScale(relLandmarks);
     const worldPts = relLandmarks.map((p) => new THREE.Vector3(
       (Number(p[0]) || 0) * TORSO_TO_METERS,
       -(Number(p[1]) || 0) * TORSO_TO_METERS,
-      -clamp(Number(p[2]) || 0, -0.5, 0.5) * TORSO_TO_METERS
+      -clamp((Number(p[2]) || 0) * depthScale, -HAND_DEPTH_LIMIT, HAND_DEPTH_LIMIT) * TORSO_TO_METERS
     ));
     const palmFwd = worldPts[9].clone().sub(worldPts[0]);
     const palmLat = sideTag === 'L'
@@ -353,6 +402,9 @@ function updateHandRigBones(bones, sideTag, wristPos, indexPos, pinkyPos, relLan
     if (palmFwd.lengthSq() > 1e-6 && palmLat.lengthSq() > 1e-6) {
       palmFwd.normalize();
       const palmNorm = new THREE.Vector3().crossVectors(palmFwd, palmLat).normalize();
+      if (prevHandNormValid[sideTag] && palmNorm.dot(prevHandNorm[sideTag]) < 0) palmNorm.negate();
+      prevHandNorm[sideTag].copy(palmNorm);
+      prevHandNormValid[sideTag] = true;
       const orthoLat = new THREE.Vector3().crossVectors(palmNorm, palmFwd).normalize();
 
       // Rest hand frame in A-pose (strictly right-handed det=+1 on BOTH L & R)
@@ -676,7 +728,7 @@ function updateGlbSkeleton(rig, extracted, frame, opts) {
 
     aimLimbBone(bones[`upperArm_${sideTag}`], REST_BASIS[`upperArm${sideTag}`], pts[sIdx], pts[eIdx], armPole);
     aimLimbBone(bones[`forearm_${sideTag}`], REST_BASIS[`forearm${sideTag}`], pts[eIdx], pts[wIdx], armPole);
-    updateHandRigBones(bones, sideTag, pts[wIdx], pts[idxPt], pts[pkPt], frame[relKey]);
+    updateHandRigBones(bones, sideTag, pts[wIdx], pts[idxPt], pts[pkPt], frame[relKey], opts.handDepthScale);
   }
 
   // 5. Legs (Two-Bone Analytic IK + Stance Foot-Lock + Metatarsal Toe-Ball Flexion)
@@ -997,6 +1049,20 @@ async function load(options) {
 function snapshot() {
   if (!ready || !dancer) return null;
   const pos = (obj) => [obj.position.x, obj.position.y, obj.position.z].map((v) => Number(v.toFixed(4)));
+  const worldPos = (name) => {
+    const bone = glbRig && glbRig.bones ? glbRig.bones[name] : null;
+    if (!bone) return null;
+    const v = new THREE.Vector3();
+    bone.getWorldPosition(v);
+    return [v.x, v.y, v.z].map((n) => Number(n.toFixed(4)));
+  };
+  const worldQuat = (name) => {
+    const bone = glbRig && glbRig.bones ? glbRig.bones[name] : null;
+    if (!bone) return null;
+    const q = new THREE.Quaternion();
+    bone.getWorldQuaternion(q);
+    return [q.x, q.y, q.z, q.w].map((n) => Number(n.toFixed(4)));
+  };
   return {
     ready,
     torso: pos(dancer.torsoGroup),
@@ -1006,6 +1072,14 @@ function snapshot() {
     rightWrist: pos(dancer.joints.wrR),
     leftAnkle: pos(dancer.joints.anL),
     rightAnkle: pos(dancer.joints.anR),
+    hands: {
+      hand_L: { pos: worldPos('hand_L'), quat: worldQuat('hand_L') },
+      hand_R: { pos: worldPos('hand_R'), quat: worldQuat('hand_R') },
+      indexTip_L: { pos: worldPos('index3_L'), quat: worldQuat('index3_L') },
+      indexTip_R: { pos: worldPos('index3_R'), quat: worldQuat('index3_R') },
+      thumbTip_L: { pos: worldPos('thumb3_L'), quat: worldQuat('thumb3_L') },
+      thumbTip_R: { pos: worldPos('thumb3_R'), quat: worldQuat('thumb3_R') },
+    },
   };
 }
 
@@ -1035,6 +1109,9 @@ function dispose() {
   stampPulseL = 0;
   stampPulseR = 0;
   lastFrameTime = 0;
+  prevHandNorm.L.set(0, 0, 1);
+  prevHandNorm.R.set(0, 0, 1);
+  resetHandContinuity();
   footLock.L.locked = false;
   footLock.R.locked = false;
   if (mount) {
@@ -1060,6 +1137,7 @@ window.NrityaDancer3D = {
   snapshot,
   setVisible,
   dispose,
+  resetHandContinuity,
   getCanvas: () => (renderer ? renderer.domElement : null),
   get ready() { return ready; },
 };

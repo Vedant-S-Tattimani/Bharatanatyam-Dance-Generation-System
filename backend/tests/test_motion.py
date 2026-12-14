@@ -21,6 +21,7 @@ from app.motion.extractor import (  # noqa: E402
     compute_rolling_floor_baseline,
     detect_foot_strikes,
     find_gaps_and_interpolate,
+    map_hand_crop_to_frame,
     max_gap_frames_for_fps,
     rotate_y,
     verify_and_assign_hand,
@@ -86,6 +87,22 @@ def test_hand_swap_detection_rejects_swapped_wrist():
     good_hand[0] = [0.71, 0.5, 0.0]
     ok2, _ = verify_and_assign_hand(good_hand, "left", pose_img, torso_img_px=200.0, img_w=1000, img_h=1000)
     assert ok2 is True
+
+
+def test_hand_crop_mapping_rescales_depth_to_frame_units():
+    """Crop z is normalized by crop width, so it must be rescaled by crop/frame width."""
+
+    class _Pt:
+        def __init__(self, x, y, z):
+            self.x, self.y, self.z = x, y, z
+
+    hl = [_Pt(0.25, 0.5, 0.1)]
+    out = map_hand_crop_to_frame(hl, x0=100, y0=200, x1=300, y1=400, width=1000, height=1000)
+    assert math.isclose(out[0, 0], (0.25 * 200 + 100) / 1000)  # full-frame x
+    assert math.isclose(out[0, 1], (0.5 * 200 + 200) / 1000)  # full-frame y
+    # Depth uses crop_width/frame_width, not full-frame width: 0.1 * 200 / 1000.
+    assert math.isclose(out[0, 2], 0.02)
+    assert not math.isclose(out[0, 2], 0.1)
 
 
 def test_foot_strike_detection_and_beat_comparison():

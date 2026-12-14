@@ -27,6 +27,11 @@ node_modules/
 .next/
 out/
 
+# === Phase 3G local validation assets (do not commit; deploy as build artifacts) ===
+frontend/public/models/natya_dancer_fallback.glb
+frontend/public/models/nritya_dancer_v2.glb
+frontend/public/clips/
+
 # === Environment & secrets ===
 .env
 .env.local
@@ -47,4 +52,9 @@ desktop.ini
 # === Logs ===
 *.log
 npm-debug.log*
+
+# === Local Tool Caches ===
+.npm-cache/
+.agent-cache/
+.pytest_cache/
 

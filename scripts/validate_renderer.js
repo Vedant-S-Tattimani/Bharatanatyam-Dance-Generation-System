@@ -27,9 +27,38 @@ assert(source.includes('function showDancerFallback(reason)'), '2D fallback stat
 assert(source.includes("'3D dancer · recorded poses'"), '3D dancer status is missing');
 assert(source.includes("'3D unavailable · 2D pose preview'"), '3D failure is not surfaced');
 const indexSource = fs.readFileSync(path.resolve(__dirname, '..', 'frontend', 'index.html'), 'utf8');
-assert(indexSource.includes('type="importmap"'), 'Three.js import map is missing');
-assert(indexSource.includes('assets/dancer3d.js'), '3D dancer module is missing');
-assert(indexSource.includes('id="dancer3dMount"'), '3D dancer mount is missing');
+if (indexSource.includes('/src/main.tsx')) {
+  assert(indexSource.includes('id="root"'), 'React root mount is missing');
+  const stageSource = fs.readFileSync(path.resolve(__dirname, '..', 'frontend', 'src', 'studio', 'StudioStage.tsx'), 'utf8');
+  assert(stageSource.includes('@/three/dancer3d'), '3D dancer module import is missing in StudioStage');
+  assert(stageSource.includes('stage__viewport'), 'Studio stage viewport is missing');
+  const baseCss = fs.readFileSync(path.resolve(__dirname, '..', 'frontend', 'src', 'styles', 'base.css'), 'utf8');
+  const studioCss = fs.readFileSync(path.resolve(__dirname, '..', 'frontend', 'src', 'styles', 'studio.css'), 'utf8');
+  assert(baseCss.includes('@font-face'), 'local studio fonts are not declared');
+  assert(baseCss.includes('--bronze:'), 'studio bronze accent token is missing');
+  assert(studioCss.includes('prefers-reduced-motion'), 'reduced-motion handling is missing');
+  const viteRigSource = fs.readFileSync(path.resolve(__dirname, '..', 'frontend', 'src', 'three', 'dancer3d.js'), 'utf8');
+  assert(viteRigSource.includes('renderer.render(scene, camera)'), 'Vite 3D dancer render call is missing');
+  assert(viteRigSource.includes('function buildDancer('), 'Vite articulated 3D dancer builder is missing');
+  assert(viteRigSource.includes('function extractPoints('), 'Vite pose_world grounding/scaling is missing');
+  assert(
+    fs.existsSync(path.resolve(__dirname, '..', 'frontend', 'public', 'models', 'natya_dancer.glb')),
+    'public/models/natya_dancer.glb is missing'
+  );
+} else {
+  assert(indexSource.includes('type="importmap"'), 'Three.js import map is missing');
+  assert(indexSource.includes('assets/dancer3d.js'), '3D dancer module is missing');
+  assert(indexSource.includes('id="dancer3dMount"'), '3D dancer mount is missing');
+  assert(indexSource.includes('assets/styles.css'), 'studio stylesheet is not linked');
+  assert(!indexSource.includes('portfolio.css'), 'legacy portfolio stylesheet is still linked');
+  assert(indexSource.includes('id="stageWrap"'), 'live stage wrapper is missing');
+  assert(indexSource.includes('id="healthPill"'), 'API health indicator is missing');
+  assert(indexSource.includes('class="hero"'), 'hero section is missing');
+  const cssSource = fs.readFileSync(path.resolve(__dirname, '..', 'frontend', 'assets', 'styles.css'), 'utf8');
+  assert(cssSource.includes('@font-face'), 'local studio fonts are not declared');
+  assert(cssSource.includes('--accent:'), 'studio accent token is missing');
+  assert(cssSource.includes('prefers-reduced-motion'), 'reduced-motion handling is missing');
+}
 const rigSource = fs.readFileSync(path.resolve(__dirname, '..', 'frontend', 'assets', 'dancer3d.js'), 'utf8');
 assert(rigSource.includes('renderer.render(scene, camera)'), '3D dancer render call is missing');
 assert(rigSource.includes('function buildDancer('), 'articulated 3D dancer builder is missing');
