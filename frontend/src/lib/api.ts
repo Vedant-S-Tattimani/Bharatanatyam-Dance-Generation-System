@@ -104,6 +104,15 @@ export function getJob(jobId: string, signal?: AbortSignal): Promise<Choreograph
   return requestJson<ChoreographyJob>(`/api/choreography/${encodeURIComponent(jobId)}`, { signal });
 }
 
+export function realignJob(jobId: string, deltaMs: number, signal?: AbortSignal): Promise<{job_id:string}> {
+  return requestJson(`/api/choreography/${encodeURIComponent(jobId)}/realign`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ delta_ms: deltaMs }),
+    signal,
+  });
+}
+
 export function listJobs(limit = 12, signal?: AbortSignal): Promise<JobSummary[]> {
   return requestJson<JobSummary[]>(`/api/jobs?limit=${limit}`, { signal });
 }

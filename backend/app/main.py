@@ -40,17 +40,19 @@ from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFi
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
 import soundfile as sf
 import torch
 
 from app.audio.analyzer import UnreadableAudioError, analyze_audio
+from app.audio.realign import realign_grid
 from app.audio.tala import get_tala
 from app.catalogue.builder import build_catalogue, load_catalogue
 from app.motion.mudra import MudraClassifier, annotation_summary, load_annotations
 from app.motion.preview import render_choreography_video
 from app.motion.refiner import MotionRefiner
 from app.motion.transition_prior import TransitionPrior
-from app.planner.choreographer import plan_choreography
+from app.planner.choreographer import NoMatchingPhrasesError, plan_choreography
 
 logger = logging.getLogger(__name__)
 
@@ -72,6 +74,10 @@ CORS_ORIGINS_ENV = "NRITYA_CORS_ORIGINS"
 
 _rebuild_lock = threading.Lock()
 _render_lock = threading.Lock()
+
+
+class GridRealignment(BaseModel):
+    delta_ms: int = Field(strict=True, ge=-250, le=250)
 
 
 def _ensure_d_drive_scratch(tmp_dir: Path) -> None:
@@ -186,6 +192,8 @@ def _generation_response(result: dict[str, Any], analysis: dict[str, Any]) -> di
         "duration_s": result["duration_s"],
         "n_frames": result["n_frames"],
         "phrase_count": result["phrase_count"],
+        "phrase_plan": result["phrase_plan"],
+        "sequence_search": result["sequence_search"],
         "adavus_used": result["adavus_used"],
         "source_stems_used": result["source_stems_used"],
         "frame_quantization_check_ms": result["frame_quantization_check_ms"],
@@ -393,6 +401,17 @@ def create_app(
             )
         return {k: v for k, v in c.items() if k != "units"}
 
+    def _compose_job(analysis: dict[str, Any], catalogue: dict[str, Any], recipe: dict[str, Any]) -> dict[str, Any]:
+        annotations = load_annotations(root, mudra_annotation_path)
+        return plan_choreography(
+            audio_analysis=analysis, catalogue=catalogue, root=root,
+            fps=recipe["fps"], allowed_adavus=set(recipe["allowed_adavus"]) or None,
+            include_unconfirmed=recipe["include_unconfirmed"], exclude_stems=set(recipe["exclude_stems"]),
+            seed=recipe["seed"], mudra_annotations=annotations or None,
+            transition_prior=transition_prior if transition_prior.available else None,
+            motion_refiner=motion_refiner if motion_refiner.available else None,
+        )
+
     @app.post("/api/choreography/generate")
     def generate_choreography(
         file: UploadFile = File(...),
@@ -457,25 +476,15 @@ def create_app(
                 # Keep only the decoded soundtrack; never retain an uploaded camera/video stream.
                 sf.write(str(source_media), audio, sample_rate, subtype="PCM_16")
             analysis["source_file"] = upload_name
-            allowed_set = {a.strip() for a in allowed_adavus.split(",") if a.strip()} or None
-            mudra_annotations = load_annotations(root, mudra_annotation_path)
-            choreo = plan_choreography(
-                audio_analysis=analysis,
-                catalogue=cat,
-                root=root,
-                fps=fps,
-                allowed_adavus=allowed_set,
-                include_unconfirmed=include_unconfirmed,
-                exclude_stems=excluded_set,
-                seed=seed,
-                mudra_annotations=mudra_annotations or None,
-                transition_prior=transition_prior if transition_prior.available else None,
-                motion_refiner=motion_refiner if motion_refiner.available else None,
-            )
-            result = {"job_id": job_id, "audio_analysis": analysis, **choreo}
+            recipe = {
+                "fps": fps, "allowed_adavus": sorted({a.strip() for a in allowed_adavus.split(",") if a.strip()}),
+                "include_unconfirmed": include_unconfirmed, "exclude_stems": sorted(excluded_set), "seed": seed,
+            }
+            choreo = _compose_job(analysis, cat, recipe)
+            result = {"job_id": job_id, "audio_analysis": analysis, "generation_recipe": recipe, **choreo}
             response = _generation_response(result, analysis)
             _persist_generated_job(out_dir, job_id, result)
-        except UnreadableAudioError as exc:
+        except (NoMatchingPhrasesError, UnreadableAudioError) as exc:
             if owns_job_dir:
                 shutil.rmtree(job_dir, ignore_errors=True)
             raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -506,6 +515,51 @@ def create_app(
         data = json.loads(job_file.read_text(encoding="utf-8"))
         data["source_available"] = _has_source(out_dir, job_id)
         return data
+
+    @app.post("/api/choreography/{job_id}/realign")
+    def realign_choreography(job_id: str, request: GridRealignment) -> dict[str, Any]:
+        prior = get_choreography_job(job_id)
+        recipe = prior.get("generation_recipe")
+        if not isinstance(recipe, dict):
+            raise HTTPException(status_code=409, detail="Generate this recording once in the current Studio before adjusting its grid.")
+        source_dir = out_dir / job_id
+        sources = sorted(
+            p for p in source_dir.glob("source.*")
+            if p.is_file() and p.suffix.lower() in ALLOWED_MEDIA_SUFFIXES - VIDEO_SUFFIXES
+            and p.resolve().parent == source_dir.resolve()
+        )
+        if len(sources) != 1:
+            raise HTTPException(status_code=404, detail="The session has no available retained audio.")
+        try:
+            analysis = realign_grid(prior["audio_analysis"], request.delta_ms)
+            choreo = _compose_job(analysis, _get_catalogue(), recipe)
+        except (ValueError, NoMatchingPhrasesError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+        new_id = uuid.uuid4().hex[:12]
+        out = out_dir / new_id
+        if (out_dir / f"{new_id}.json").exists() or (out_dir / f"{new_id}{SUMMARY_SUFFIX}").exists():
+            raise HTTPException(status_code=409, detail="Please retry to allocate a new job ID.")
+        try:
+            out.mkdir(exist_ok=False)
+        except FileExistsError as exc:
+            raise HTTPException(status_code=409, detail="Please retry to allocate a new job ID.") from exc
+        try:
+            source = sources[0]
+            dest = out / source.name
+            try:
+                os.link(source, dest)
+            except OSError:
+                shutil.copyfile(source, dest)
+            _persist_generated_job(out_dir, new_id, {
+                "job_id": new_id, "audio_analysis": analysis, "generation_recipe": recipe,
+                "grid_realignment": {"parent_job_id": job_id, "delta_ms": request.delta_ms}, **choreo,
+            })
+        except Exception as exc:
+            shutil.rmtree(out, ignore_errors=True)
+            logger.exception("Could not save manually realigned job %s", new_id)
+            raise HTTPException(status_code=500, detail="The previous session is unchanged; the adjusted copy could not be saved.") from exc
+        return {"job_id": new_id}
 
     @app.get("/api/reference-model")
     def reference_model_info() -> dict[str, Any]:

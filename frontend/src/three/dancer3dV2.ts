@@ -24,6 +24,7 @@ import {
 import { loadLegacyFallbackRig, type LegacyFallbackRig } from '@/three/legacyFallback67';
 
 import { LiveHumanRig } from './liveHumanRetarget';
+import { minimumHandViewDistance } from './handsCamera';
 export type StageFraming = 'full' | 'upper' | 'wide' | 'shoulder' | 'hands' | 'feet';
 export type QualityProfile = 'high' | 'low';
 export type ActiveRigMode = 'phase3c2-75' | 'nritya-human-75' | 'production-fallback-67';
@@ -236,6 +237,10 @@ let activeClipId: string | null = null;
 let activeTransition: ActiveTransition | null = null;
 let validationModeActive = false;
 let currentFraming: StageFraming = 'full';
+let handOrbitOverride = false;
+const CLOSEUP_BONES=['DEF-hand.L','DEF-hand.R','DEF-f_index.03.L','DEF-f_index.03.R',
+  'DEF-f_middle.03.L','DEF-f_middle.03.R','DEF-f_pinky.03.L','DEF-f_pinky.03.R',
+  'DEF-thumb.03.L','DEF-thumb.03.R'];
 let currentQuality: QualityProfile = 'high';
 let structureReport: GlbStructureReport | null = null;
 let wireframeEnabled = false;
@@ -381,7 +386,7 @@ function getCameraPreset(mode: StageFraming, aspect: number, offsetX = 0): { pos
     case 'shoulder':
       return { pos: [offsetX + 0.32, 1.32, 1.02 + aspectPad * 0.2], target: [offsetX + 0.14, 1.24, 0] };
     case 'hands':
-      return { pos: [offsetX, 1.24, 1.48 + aspectPad * 0.3], target: [offsetX, 1.16, 0] };
+      return { pos: [offsetX, 1.19, 1.88 + aspectPad * 0.60], target: [offsetX, 1.19, 0] };
     case 'feet':
       return { pos: [offsetX + 0.35, 0.34, 1.18 + aspectPad * 0.2], target: [offsetX, 0.14, 0] };
     case 'full':
@@ -392,15 +397,41 @@ function getCameraPreset(mode: StageFraming, aspect: number, offsetX = 0): { pos
 
 function applyFraming(mode: StageFraming, offsetX = 0, snapOrbit = true): void {
   currentFraming = mode;
+  handOrbitOverride = false;
   if (!camera) return;
   const preset = getCameraPreset(mode, camera.aspect, offsetX);
   camera.position.set(preset.pos[0], preset.pos[1], preset.pos[2]);
   if (orbit && snapOrbit) {
+    orbit.maxDistance=5.5;
     orbit.target.set(preset.target[0], preset.target[1], preset.target[2]);
     orbit.update();
   } else {
     camera.lookAt(preset.target[0], preset.target[1], preset.target[2]);
   }
+}
+
+function updateLiveHandFraming(dt: number, snap = false): void {
+  if (!camera || !orbit || !liveHumanRig || currentFraming !== 'hands' || handOrbitOverride) return;
+  const head=resolveBone('DEF-spine.006');
+  const torso=resolveBone('DEF-spine.003');
+  if (!head || !torso) return;
+  const headPoint=head.getWorldPosition(new THREE.Vector3());
+  const body=torso.getWorldPosition(new THREE.Vector3());
+  const points=[headPoint.clone().add(new THREE.Vector3(0,.16,0))];
+  for (const name of CLOSEUP_BONES) {
+    const bone=resolveBone(name);
+    if (bone) points.push(bone.getWorldPosition(new THREE.Vector3()));
+  }
+  const move=snap?1:smoothingAlpha(dt,.125);
+  const x=THREE.MathUtils.lerp(orbit.target.x,body.x,move);
+  const y=THREE.MathUtils.lerp(orbit.target.y,THREE.MathUtils.clamp(headPoint.y-.28,.93,1.27),move);
+  const necessary=minimumHandViewDistance(points,x,y,camera.aspect,camera.fov);
+  // Widen as soon as the silhouette needs it, close gradually to avoid a zoom pulse.
+  const z=snap?necessary:Math.max(necessary,THREE.MathUtils.lerp(camera.position.z,necessary,smoothingAlpha(dt,.28)));
+  orbit.maxDistance=Math.max(5.5,z+.2);
+  orbit.target.set(x,y,0);
+  camera.position.set(x,y,z);
+  orbit.update();
 }
 
 function renderScene(): void {
@@ -858,6 +889,7 @@ async function load(options: LoadDancerOptions): Promise<LoadDancerResult> {
   orbit.dampingFactor = 0.08;
   orbit.minDistance = 0.65;
   orbit.maxDistance = 5.5;
+  orbit.addEventListener('start',()=>{handOrbitOverride=true;});
   applyFraming('full', 0, true);
 
   scene.add(new THREE.HemisphereLight(0xfff1de, 0x3b1a1c, 1.35));
@@ -1250,6 +1282,7 @@ function update(frame: MotionFrame, options: DancerUpdateOptions = {}): void {
         modelRoot?.updateMatrixWorld(true);
         updateUniqueSkeletons();
         updateFloorEffects(options, dt);
+        updateLiveHandFraming(dt,options.snap===true);
       }
     } else {
       applyLandmarkFrameFallback(frame, options);
@@ -1425,16 +1458,19 @@ function resize(width: number, height: number): void {
   renderer.setSize(w, h, false);
   camera.aspect = w / h;
   camera.updateProjectionMatrix();
+  updateLiveHandFraming(0,true);
   if (isReady) renderScene();
 }
 
 function setFraming(mode: StageFraming): void {
   applyFraming(mode, smoothedCamX, true);
+  updateLiveHandFraming(0,true);
   if (isReady) renderScene();
 }
 
 function resetOrbit(): void {
   applyFraming(currentFraming, smoothedCamX, true);
+  updateLiveHandFraming(0,true);
   if (isReady) renderScene();
 }
 

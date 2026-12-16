@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import type { DancerUpdateOptions, MotionFrame } from '@/lib/types';
-import { limitedSegment, missingHandRelease, poseRotationStep, readFacialCapture, readHandCapture } from './liveTrackingQuality';
+import { HandJointTracking, limitedFingerHinge, limitedSegment, neutralTrackedGaze, readFacialCapture, readHandCapture, stepTrackedGaze } from './liveTrackingQuality';
 import { FootContactSolver, contactFootLift, POSE_SMOOTH_TAU_S, resolvePoseStep, smoothLinearStep, smoothingAlpha } from './contact';
 
 const UNIT = 0.46;
@@ -78,11 +78,10 @@ export class LiveHumanRig {
   private travel = 0;
   private previousTravel = 0;
   private lastFace = new Map<string, number>();
-  private handLastSeen = { L: -Infinity, R: -Infinity };
   private handMetrics = { L: { observed: 0, missing: 0, rejectedLinks: 0 }, R: { observed: 0, missing: 0, rejectedLinks: 0 } };
-  private gaze = { x: 0, y: 0 };
+  private gaze = neutralTrackedGaze();
   private faceLastSeen = -Infinity;
-  private lastHand = new Map<string, THREE.Quaternion>();
+  private handJoints = new Map<string, HandJointTracking>();
   private metrics = { frames: 0, supportedL: false, supportedR: false };
 
   constructor(find: (name: string) => THREE.Bone | undefined, meshes: THREE.SkinnedMesh[]) {
@@ -102,10 +101,9 @@ export class LiveHumanRig {
     this.smooth = null;
     this.contacts.L.reset();
     this.contacts.R.reset();
-    this.lastHand.clear();
+    this.handJoints.clear();
     this.lastFace.clear();
-    this.handLastSeen = { L: -Infinity, R: -Infinity };
-    this.gaze = { x: 0, y: 0 };
+    this.gaze = neutralTrackedGaze();
     this.faceLastSeen = -Infinity;
   }
 
@@ -250,55 +248,55 @@ export class LiveHumanRig {
   }
 
   private hand(side: Side, rel: unknown, fore: THREE.Vector3, front: THREE.Vector3, opts: DancerUpdateOptions, snap: boolean, dt: number, time: number) {
-    if (snap) {
-      this.handLastSeen[side] = -Infinity;
-      for (const n of this.lastHand.keys()) if (n.endsWith(`.${side}`)) this.lastHand.delete(n);
-    }
     const handName=`DEF-hand.${side}`;
     const hand = this.bind(handName)!;
     const index=`DEF-f_index.01.${side}`,middle=`DEF-f_middle.01.${side}`,pinky=`DEF-f_pinky.01.${side}`;
     const capture=readHandCapture(rel,number(opts.handDepthScale)||.58);
-    const apply=(n:string,b:Rest,w:number,tau:number)=>{
-      const prev=this.lastHand.get(n)??b.local;
-      b.bone.quaternion.copy(poseRotationStep(prev,b.bone.quaternion,dt,w,tau,snap));
-      this.lastHand.set(n,b.bone.quaternion.clone());
-      b.bone.updateWorldMatrix(false,false);
-    };
-    if (!capture) {
-      this.handMetrics[side].missing++;
-      const release=missingHandRelease(time-this.handLastSeen[side]);
-      this.aim(handName,middle,fore,front);
-      hand.bone.quaternion.copy((this.lastHand.get(handName)??hand.local).clone().slerp(hand.bone.quaternion,release));
-      hand.bone.updateWorldMatrix(false,false);
-      for (const [n] of fingers) for (let j=1;j<=3;j++) {
-        const name=`DEF-${n}.0${j}.${side}`, b=this.bind(name);
-        if (b) b.bone.quaternion.copy(this.lastHand.get(name) ?? b.local).slerp(b.local,release);
+    const apply=(name:string,item:Rest,target:THREE.Quaternion|null,fallback:THREE.Quaternion,speed:number,tau:number)=>{
+      let state=this.handJoints.get(name);
+      if (!state) {
+        state=new HandJointTracking();
+        this.handJoints.set(name,state);
       }
-      return;
-    }
-    this.handMetrics[side].observed++;
-    this.handLastSeen[side]=time;
-    const {points:q,along,across,palmLength}=capture;
+      item.bone.quaternion.copy(state.step(target,fallback,time,dt,speed,tau,snap));
+      item.bone.updateWorldMatrix(false,false);
+    };
+    this.handMetrics[side][capture?'observed':'missing']++;
     const restAcross=this.bind(index)!.position.clone().sub(this.bind(pinky)!.position);
-    const axis=along.normalize().lerp(fore.clone().normalize(),.10);
-    this.aim(handName,middle,axis,across,restAcross);
-    apply(handName,hand,13,.038);
+    if (capture) {
+      const axis=capture.along.clone().normalize().lerp(fore.clone().normalize(),.10);
+      this.aim(handName,middle,axis,capture.across,restAcross);
+      apply(handName,hand,hand.bone.quaternion,hand.local,13,.038);
+    } else {
+      this.aim(handName,middle,fore,front);
+      apply(handName,hand,null,hand.bone.quaternion,13,.038);
+    }
     for (const [name,chain] of fingers) {
       let preceding: THREE.Vector3 | null=null;
+      let chainTrustworthy=capture!==null;
       for (let j=0;j<3;j++) {
         const key=`DEF-${name}.0${j+1}.${side}`;
-        const item=this.bind(key)!;
-        const child=j<2?`DEF-${name}.0${j+2}.${side}`:null;
-        const delta=dir(q,chain[j]!,chain[j+1]!);
-        const target=limitedSegment(preceding,delta,palmLength,name==='thumb'?1.61:1.99);
-        if (!target) {
-          this.handMetrics[side].rejectedLinks++;
-          item.bone.quaternion.copy(this.lastHand.get(key)??item.local);
+        const item=this.bind(key);
+        if (!item) continue;
+        if (!capture || !chainTrustworthy) {
+          apply(key,item,null,item.local,17,.032);
           continue;
         }
-        preceding=target;
-        this.aim(key,child,target,across,restAcross);
-        apply(key,item,17,.032);
+        const delta=dir(capture.points,chain[j]!,chain[j+1]!);
+        const target=limitedSegment(preceding,delta,capture.palmLength,name==='thumb'?1.61:1.99);
+        if (!target) {
+          this.handMetrics[side].rejectedLinks++;
+          // A dislocated proximal estimate does not validate the joints past it.
+          chainTrustworthy=false;
+          apply(key,item,null,item.local,17,.032);
+          continue;
+        }
+        const hinge: THREE.Vector3=preceding && name!=='thumb'
+          ? limitedFingerHinge(preceding,target,capture.across,j===1?'middle':'tip') : target;
+        preceding=hinge;
+        const child=j<2?`DEF-${name}.0${j+2}.${side}`:null;
+        this.aim(key,child,hinge,capture.across,restAcross);
+        apply(key,item,item.bone.quaternion,item.local,17,.032);
       }
     }
   }
@@ -306,7 +304,6 @@ export class LiveHumanRig {
   private face(frame: MotionFrame,snap: boolean,dt: number,time: number) {
     if (snap) {
       this.lastFace.clear();
-      this.gaze = {x:0,y:0};
       this.faceLastSeen = -Infinity;
     }
     const capture=readFacialCapture(frame.face_arkit,frame.face_expr);
@@ -320,10 +317,8 @@ export class LiveHumanRig {
         const w=snap?1:smoothingAlpha(dt,tau);
         this.lastFace.set(key,old+(bound(value,0,1)-old)*w);
       }
-      const w=snap?1:smoothingAlpha(dt,.062);
-      this.gaze.x+=(capture.gazeX-this.gaze.x)*w;
-      this.gaze.y+=(capture.gazeY-this.gaze.y)*w;
     }
+    this.gaze=stepTrackedGaze(this.gaze,capture,time,dt,snap);
     for (const [key,value] of this.lastFace) this.morph(key,value);
     const head=this.bind('DEF-spine.006')!;
     const headDelta=head.bone.getWorldQuaternion(new THREE.Quaternion()).multiply(head.rotation.clone().invert());

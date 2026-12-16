@@ -127,6 +127,68 @@ def _infer_tala_cycle(song_beats: list[dict[str, Any]], explicit_tala_beats: int
     return max_pos if max_pos >= 2 else 8
 
 
+def _onset_array(values: list[float] | None) -> np.ndarray:
+    """Normalise optional analysis input without inventing rhythmic evidence."""
+    if not values:
+        return np.array([], dtype=float)
+    parsed = [float(value) for value in values if isinstance(value, (float, int)) and math.isfinite(value) and value >= 0]
+    return np.unique(parsed)
+
+
+def _window_rhythm(
+    beats: list[float], onsets: np.ndarray, accents: np.ndarray,
+) -> dict[str, Any] | None:
+    span = len(beats) - 1
+    if span < 2 or len(onsets) < 4:
+        return None
+    lo, hi = np.searchsorted(onsets, [beats[0], beats[-1]], side="left")
+    density = float((hi - lo) / span)
+    beat_period = float(np.median(np.diff(beats)))
+    tolerance = min(0.11, 0.20 * beat_period)
+    window_peaks = accents[(accents >= beats[0] - tolerance) & (accents < beats[-1] - tolerance)]
+    accented_beats = [
+        t for t in beats[:-1] if len(window_peaks) and float(np.min(np.abs(window_peaks - t))) <= tolerance
+    ]
+    # Percussion accents inform a small preference for recorded step density;
+    # a drum onset is not a footstep requirement.
+    target_density = float(np.clip(0.27 + 0.205 * density + 0.18 * len(accented_beats) / span, .27, .96))
+    return {
+        "texture": "sparse" if density < .9 else "steady" if density < 1.7 else "busy",
+        "onsets_per_beat": round(density, 3),
+        "accented_beats_s": accented_beats,
+        "target_strikes_per_beat": round(target_density, 3),
+        "beat_period_s": beat_period,
+        "beat_span": span,
+    }
+
+
+def _rhythm_match(
+    context: dict[str, Any] | None, mapped: np.ndarray,
+) -> tuple[float, dict[str, Any] | None]:
+    if context is None:
+        return 0., None
+    span = context["beat_span"]
+    anchors = np.asarray(context["accented_beats_s"], dtype=float)
+    source_rate = len(mapped) / span if len(mapped) else None
+    matched = None
+    cost = 0.
+    if source_rate is not None:
+        cost = 1.15 * min(1., abs(source_rate - context["target_strikes_per_beat"]))
+        if len(anchors):
+            distance = np.min(np.abs(anchors[:, None] - mapped[None, :]), axis=1)
+            period = context["beat_period_s"]
+            matched = int(np.sum(distance <= min(.12, .20 * period)))
+            cost += .30 * float(np.mean(np.clip(distance / max(.09, .33 * period), 0., 1.)))
+    return cost, {
+        "texture": context["texture"],
+        "onsets_per_beat": context["onsets_per_beat"],
+        "accented_beats": len(anchors),
+        "target_strikes_per_beat": context["target_strikes_per_beat"],
+        "source_strikes_per_beat": round(source_rate, 3) if source_rate is not None else None,
+        "matched_accents": matched,
+    }
+
+
 def _select_unit_sequence(
     units: list[dict[str, Any]],
     song_beats: list[dict[str, Any]],
@@ -144,8 +206,12 @@ def _select_unit_sequence(
     song_intensity: float | None = None,
     tala_beats: int | None = None,
     nadai: dict[str, Any] | None = None,
+    inferred_sam: bool = False,
+    root: Path | None = None,
+    percussive_onsets: list[float] | None = None,
+    strong_onsets: list[float] | None = None,
 ) -> list[dict[str, Any]]:
-    """Greedily schedule phrase units over song beat windows aligning natively to Multi-Tala Sam cycles, cadences, and Nadai."""
+    """Partition the song, then search competing paths across the entire sequence."""
     excluded_norm = {s.lower() for s in (exclude_stems or set()) if s}
     pool = [
         u
@@ -160,165 +226,239 @@ def _select_unit_sequence(
 
     rng = np.random.default_rng(seed)
     beat_times = [float(b["time_s"]) for b in song_beats]
-    n_beats = len(beat_times)
-    sam_idx = next((i for i, b in enumerate(song_beats) if b.get("is_sam")), 0)
-    cycle_beats = _infer_tala_cycle(song_beats, tala_beats)
-    window_step = cycle_beats if cycle_beats <= 8 else max(4, cycle_beats // 2)
-    nadai_gati = str((nadai or {}).get("gati") or "chatusra").lower()
-    nadai_conf = float((nadai or {}).get("confidence") or 0.0)
+    if not np.isfinite(beat_times).all() or not np.all(np.diff(beat_times) > 0):
+        raise NoMatchingPhrasesError("Expected strictly increasing beat timestamps.")
+    cycle = _infer_tala_cycle(song_beats, tala_beats)
+    lengths = {len(u["beat_times_s"]) - 1 for u in pool}
+    windows = _partition_beats(song_beats, lengths, cycle, inferred_sam)
+    energies = [b.get("energy") for b in song_beats[:-1]]
+    use_energy = all(e is not None for e in energies)
+    low, high = (min(energies), max(energies)) if use_energy else (0., 0.)
+    gati = str((nadai or {}).get("gati", "")).lower()
+    confident = float((nadai or {}).get("confidence") or 0) >= 0.20
+    preferred = {"tisra": LYRICAL_TISRA_ADAVUS, "khanda": PERCUSSIVE_KHANDA_ADAVUS}.get(gati, set())
+    beam: list[tuple[float, list[dict[str, Any]]]] = [(0., [])]
+    endpoints: dict[tuple[str, int], dict[str, Any]] = {}
+    audible_onsets = _onset_array(percussive_onsets)
+    loud_onsets = _onset_array(strong_onsets)
 
-    schedule: list[dict[str, Any]] = []
-    cur = sam_idx if 0 < sam_idx < window_step else 0
-    idx_queue: list[tuple[int, int]] = [(0, cur)] if cur > 0 else []
-
-    recent_adavus: list[str] = []
-    recent_stems: list[str] = []
-    prev_unit: dict[str, Any] | None = None
-    prev_end_pose: list[list[float]] = []
-    prev_end_lh: list[list[float]] | None = None
-    prev_end_rh: list[list[float]] | None = None
-    prev_mudra_labels: set[str] = set()
-
-    while idx_queue or cur < n_beats - 1:
-        if idx_queue:
-            w_start, w_end = idx_queue.pop(0)
+    for start, end in windows:
+        target = beat_times[start:end + 1]
+        span = end - start
+        rhythm = _window_rhythm(target, audible_onsets, loud_onsets)
+        bpm = 60 * span / (target[-1] - target[0])
+        cadence = bool(song_beats[end].get("is_cadence_end"))
+        if use_energy:
+            energy = _normalized_target_energy([low, float(np.mean(energies[start:end])), high], 0.5, song_intensity)
         else:
-            w_start = cur
-            max_end = min(n_beats - 1, cur + window_step)
-            # Align window end cleanly onto next Sam beat when cycling multi-tala (5, 6, 7, 8, 14)
-            next_sam = next(
-                (j for j in range(cur + 2, min(n_beats, cur + window_step + 2)) if song_beats[j].get("is_sam")),
-                None,
+            energy = _normalized_target_energy(
+                energy_curve, target[0] / max(song_duration_s, beat_times[-1], 1e-6), song_intensity,
             )
-            w_end = next_sam if (next_sam is not None and (cycle_beats <= 8 or next_sam - cur <= window_step + 1)) else max_end
-            if w_end <= w_start:
+
+        candidates = []
+        for u in pool:
+            available = len(u["beat_times_s"]) - 1
+            if available < span or (span in lengths and available != span):
+                continue
+            src = u["beat_times_s"][:span + 1]
+            ann = (mudra_annotations or {}).get(str(u["unit_id"]), {})
+            labels = [str(x) for x in ann.get("labels", []) if x]
+            confidence = max(float(ann.get(side, {}).get("confidence", 0)) for side in ("left", "right"))
+            strikes = u.get("foot_strikes") or []
+            mapped_strikes = _mapped_strike_times(src, target, strikes)
+            strike_cost, strike_count = _strike_fit(src, target, strikes, mapped=mapped_strikes)
+            rhythm_cost, rhythm_report = _rhythm_match(rhythm, mapped_strikes)
+            terms = dict(
+                length=0.1 * (available - span),
+                tempo=1.5 * abs(math.log2(max(bpm, 30.) / max(float(u["bpm"]), 30.))),
+                coverage=-0.35 * (float(u["left_hand_ratio"]) + float(u["right_hand_ratio"])),
+                energy=abs(ADAVU_ENERGY.get(u["adavu"], 0.5) - energy) * 2.0 if energy is not None else 0.,
+                strikes=strike_cost,
+                rhythm_texture=rhythm_cost,
+                mudra=-mudra_weight * 0.25 * confidence if labels else 0.,
+                cadence=-0.55 if cadence and u["adavu"] in CADENCE_ADAVUS else 0.,
+                nadai=-0.22 if confident and u["adavu"] in preferred else 0.,
+                tie_break=float(rng.uniform(0., 1e-9)),
+            )
+            candidates.append({
+                "unit": u, "cost_terms": terms, "song_beat_start_idx": start, "song_beat_end_idx": end,
+                "window_end_idx": end, "window_bpm": round(bpm, 2), "target_beats_s": target,
+                "src_beats_s": src, "section_start": bool(song_beats[start].get("is_section_start")),
+                "is_sam_start": bool(song_beats[start].get("is_sam")), "is_cadence_end": cadence,
+                "target_energy": round(energy, 4) if energy is not None else None,
+                "mudra_labels": labels, "mudra_confidence": round(confidence, 4),
+                "source_strike_count": strike_count,
+                "audio_rhythm": rhythm_report,
+            })
+
+        # Bound prior inference per path, retaining the strongest local alternatives.
+        choices = sorted(candidates, key=lambda c: sum(c["cost_terms"].values()))[:32]
+        extensions = []
+        for total, path in beam:
+            prev = path[-1] if path else None
+            prior = [None] * len(choices)
+            boundary = None
+            if prev:
+                full = len(prev["src_beats_s"]) == len(prev["unit"]["beat_times_s"])
+                boundary = _exit_signature(prev, root, endpoints)
+                if full and getattr(transition_prior, "available", False):
+                    prior = transition_prior.score_many(prev["unit"], [c["unit"] for c in choices])
+            for item, score in zip(choices, prior):
+                terms = item["cost_terms"].copy()
+                terms.update(_join_cost(path, item, boundary, score, transition_weight, mudra_weight))
+                cost = sum(terms.values())
+                extensions.append((total + cost, path, {
+                    **item, "cost_terms": terms, "total_cost": cost,
+                    "transition_score": round(float(score), 4) if score is not None else None,
+                }))
+
+        # Keep distinct exits so a cheap opening cannot displace every future-compatible pose.
+        beam = []
+        seen = set()
+        for total, path, item in sorted(extensions, key=lambda row: row[0]):
+            uid = item["unit"]["unit_id"]
+            if uid not in seen:
+                seen.add(uid)
+                beam.append((total, path + [item]))
+            if len(beam) == 8:
                 break
-        n_intervals = w_end - w_start
-        window_cadence_end = bool(song_beats[w_end].get("is_cadence_end"))
-        target_energy = _normalized_target_energy(
-            energy_curve,
-            beat_times[w_start] / max(song_duration_s, beat_times[-1], 1e-6),
-            song_intensity=song_intensity,
+    return beam[0][1]
+
+
+def _partition_beats(
+    beats: list[dict[str, Any]], lengths: set[int], cycle: int, inferred_sam: bool,
+) -> list[tuple[int, int]]:
+    """Minimum-cost tiling on the actual beat grid. Never cross a hard boundary."""
+    limit = min(max(lengths), cycle if cycle <= 8 else cycle // 2)
+    costs = [0.]
+    parent = [0]
+    floor = 0
+    for end in range(1, len(beats)):
+        options = []
+        for start in range(max(floor, end - limit), end):
+            span = end - start
+            # Prefer a full opening over an abbreviated pickup of equal cost.
+            crop = 0. if span in lengths else 2.0 + (0.2 if start == floor else 0.)
+            # Break ties in favor of covering more intervals with intact units.
+            if span not in lengths:
+                crop += 0.06 * span
+            fragment = 1.5 if span == 1 else 0.
+            sam = 0.3 if beats[start].get("is_sam") else 0.
+            options.append((costs[start] + 1 + crop + fragment - sam, start))
+        cost, prev = min(options)
+        costs.append(cost)
+        parent.append(prev)
+        beat = beats[end]
+        if (beat.get("is_section_start") or beat.get("is_cadence_end")
+                or (beat.get("is_sam") and not inferred_sam)):
+            floor = end
+    result = []
+    end = len(beats) - 1
+    while end:
+        result.append((parent[end], end))
+        end = parent[end]
+    return result[::-1]
+
+
+def _mapped_strike_times(src: list[float], target: list[float], strikes: list[dict[str, Any]]) -> np.ndarray:
+    times = [float(s["time_s"]) for s in strikes if src[0] <= s["time_s"] <= src[-1]]
+    if not times:
+        return np.array([], dtype=float)
+    tb, sb = _build_beat_locked_warp(src, target, 0., strikes)
+    return np.interp(times, sb, tb)
+
+
+def _strike_fit(
+    src: list[float], target: list[float], strikes: list[dict[str, Any]], *, mapped: np.ndarray | None = None,
+) -> tuple[float, int]:
+    """Score the same warp used for execution. Discourage sparse or absent contacts."""
+    if mapped is None:
+        mapped = _mapped_strike_times(src, target, strikes)
+    if not len(mapped):
+        return 3., 0
+    distances = np.abs(mapped[:, None] - np.asarray(target))
+    errors = distances.min(axis=1)
+    covered = len(set(distances.argmin(axis=1)))
+    sparse = 3.0 * max(0., 0.65 - covered / (len(target) - 1))
+    return float(3 * errors.mean() + 7 * errors.max() + sparse), len(mapped)
+
+
+def _exit_signature(
+    item: dict[str, Any], root: Path | None, cache: dict[tuple[str, int], dict[str, Any]],
+) -> dict[str, Any] | None:
+    """Read the actual cut point for excerpts. Never use a full-unit prior there."""
+    u = item["unit"]
+    if len(item["src_beats_s"]) == len(u["beat_times_s"]):
+        return u
+    if root is None:
+        return None
+    key = (u["unit_id"], len(item["src_beats_s"]))
+    if key not in cache:
+        from app.catalogue.builder import _hand_signature, _pose_signature
+
+        try:
+            frames = json.loads((root / u["motion_path"]).read_text(encoding="utf-8"))["frames"]
+            cut = item["src_beats_s"][-1]
+            frame = min(frames[u["start_frame"]:u["end_frame"] + 1], key=lambda f: abs(f["t"] - cut))
+            cache[key] = {
+                "end_pose": _pose_signature(frame),
+                "end_left_hand": _hand_signature(frame, "left_hand_rel"),
+                "end_right_hand": _hand_signature(frame, "right_hand_rel"),
+            }
+        except (OSError, ValueError, IndexError, KeyError, TypeError, AttributeError):
+            # Missing candidates are never substituted at execution. The selected
+            # segment is checked by the motion loader before producing any job.
+            return None
+    return cache[key]
+
+
+def _join_cost(
+    path: list[dict[str, Any]], item: dict[str, Any], boundary: dict[str, Any] | None,
+    score: float | None, transition_weight: float, mudra_weight: float,
+) -> dict[str, float]:
+    terms = dict(pose=0., excerpt_pose=0., hands=0., stance=0., repetition=0., reused_excerpt=0., transition=0.)
+    if not path:
+        return terms
+    u = item["unit"]
+    prev = path[-1]
+    if boundary:
+        pose = boundary["end_pose"]
+        start = u["start_pose"]
+        key = "pose" if boundary is prev["unit"] else "excerpt_pose"
+        terms[key] = 2.0 * _pose_distance(pose, start)
+        if len(pose) == len(start) == 12:
+            # The transition metric uses the worst supporting foot. RMS across
+            # both ankles can hide a large horizontal displacement on one side.
+            step = np.asarray(pose[-2:]) - np.asarray(start[-2:])
+            horizontal = np.linalg.norm(step[:, [0, 2]], axis=1)
+            terms["stance"] = 2.2 * float(horizontal.max())
+        terms["hands"] = 1.6 * _hand_pair_distance(
+            boundary.get("end_left_hand"), boundary.get("end_right_hand"),
+            u.get("start_left_hand"), u.get("start_right_hand"),
         )
-        best_score = float("inf")
-        best_unit: dict[str, Any] | None = None
-        best_cand_i = -1
-        transition_scores: list[float | None] = [None] * len(pool)
-        if (
-            prev_unit is not None
-            and transition_prior is not None
-            and getattr(transition_prior, "available", False)
-        ):
-            transition_scores = transition_prior.score_many(prev_unit, pool)
-
-        for cand_i, u in enumerate(pool):
-            u_intervals = len(u["beat_times_s"]) - 1
-            if u_intervals < n_intervals:
-                length_pen = (n_intervals - u_intervals) * 1.2
-            elif u_intervals == n_intervals:
-                length_pen = -0.08
-            else:
-                length_pen = min(0.25, (u_intervals - n_intervals) * 0.04)
-            tempo_pen = abs(math.log2(max(song_bpm, 30.0) / max(float(u["bpm"]), 30.0))) * 1.5
-            pose_pen = _pose_distance(prev_end_pose, u["start_pose"]) * 1.2 if prev_end_pose else 0.0
-            hand_pen = (
-                _hand_pair_distance(prev_end_lh, prev_end_rh, u.get("start_left_hand"), u.get("start_right_hand")) * 1.4
-                if prev_end_pose
-                else 0.0
-            )
-            hand_bonus = -0.35 * (float(u["left_hand_ratio"]) + float(u["right_hand_ratio"]))
-            repeat_pen = 0.0
-            if recent_adavus and u["adavu"] == recent_adavus[-1]:
-                repeat_pen += 0.45
-            if u["source_stem"] in recent_stems[-3:]:
-                repeat_pen += 0.30
-            if len(recent_stems) >= 2 and u["source_stem"] == recent_stems[-1] == recent_stems[-2]:
-                # Prevent an entire multi-phrase song from looping one single video clip.
-                stem_streak = 0
-                for s in reversed(recent_stems):
-                    if s == u["source_stem"]:
-                        stem_streak += 1
-                    else:
-                        break
-                repeat_pen += 0.45 * (stem_streak - 1)
-            energy_pen = (
-                abs(ADAVU_ENERGY.get(u["adavu"], 0.5) - target_energy) * 0.9
-                if target_energy is not None else 0.0
-            )
-            mudra_term = 0.0
-            if mudra_annotations:
-                ann = mudra_annotations.get(str(u["unit_id"]), {})
-                labels = [str(x) for x in ann.get("labels", []) if x]
-                if labels:
-                    confidence = max(
-                        float(ann.get(side, {}).get("confidence", 0.0)) for side in ("left", "right")
-                    )
-                    mudra_term -= mudra_weight * 0.25 * confidence
-                    if prev_mudra_labels:
-                        mudra_term += mudra_weight * 0.20 * len(prev_mudra_labels.intersection(labels))
-            join_score = transition_scores[cand_i] if cand_i < len(transition_scores) else None
-            transition_term = (
-                transition_weight * (1.0 - float(join_score)) if join_score is not None else 0.0
-            )
-            cadence_bonus = -0.55 if (window_cadence_end and u["adavu"] in CADENCE_ADAVUS) else 0.0
-            nadai_bias = 0.0
-            if nadai_conf >= 0.20:
-                if nadai_gati == "tisra" and u["adavu"] in LYRICAL_TISRA_ADAVUS:
-                    nadai_bias = -0.22
-                elif nadai_gati == "khanda" and u["adavu"] in PERCUSSIVE_KHANDA_ADAVUS:
-                    nadai_bias = -0.22
-            jitter = float(rng.uniform(0.0, 0.03))
-            score = (
-                length_pen + tempo_pen + pose_pen + hand_pen + hand_bonus
-                + repeat_pen + energy_pen + mudra_term + transition_term
-                + cadence_bonus + nadai_bias + jitter
-            )
-            if score < best_score:
-                best_score = score
-                best_unit = u
-                best_cand_i = cand_i
-
-        assert best_unit is not None
-        used_intervals = min(n_intervals, len(best_unit["beat_times_s"]) - 1)
-        target_beats = beat_times[w_start : w_start + used_intervals + 1]
-        src_beats = best_unit["beat_times_s"][: used_intervals + 1]
-        best_ann = (mudra_annotations or {}).get(str(best_unit["unit_id"]), {})
-        best_mudra_labels = [str(x) for x in best_ann.get("labels", []) if x]
-        best_mudra_confidence = max(
-            (float(best_ann.get(side, {}).get("confidence", 0.0)) for side in ("left", "right")),
-            default=0.0,
-        )
-        best_join_score = (
-            transition_scores[best_cand_i]
-            if 0 <= best_cand_i < len(transition_scores) else None
-        )
-        schedule.append({
-            "unit": best_unit,
-            "song_beat_start_idx": w_start,
-            "song_beat_end_idx": w_start + used_intervals,
-            "target_beats_s": target_beats,
-            "src_beats_s": src_beats,
-            "is_sam_start": bool(song_beats[w_start].get("is_sam")),
-            "is_cadence_end": bool(song_beats[w_start + used_intervals].get("is_cadence_end")),
-            "target_energy": round(target_energy, 4) if target_energy is not None else None,
-            "mudra_labels": best_mudra_labels,
-            "mudra_confidence": round(best_mudra_confidence, 4),
-            "transition_score": round(float(best_join_score), 4) if best_join_score is not None else None,
-        })
-        if w_start >= cur:
-            cur = w_start + used_intervals
-        elif w_start + used_intervals < w_end:
-            idx_queue.insert(0, (w_start + used_intervals, w_end))
-
-        prev_unit = best_unit
-        prev_end_pose = best_unit["end_pose"]
-        prev_end_lh = best_unit.get("end_left_hand")
-        prev_end_rh = best_unit.get("end_right_hand")
-        recent_adavus.append(best_unit["adavu"])
-        recent_stems.append(best_unit["source_stem"])
-        prev_mudra_labels = set(best_mudra_labels)
-
-    return schedule
+    else:
+        terms["excerpt_pose"] = 1.
+    if score is not None:
+        terms["transition"] = transition_weight * (1. - score)
+    if prev["unit"]["adavu"] == u["adavu"]:
+        terms["repetition"] += 0.85
+    if any(s["unit"]["adavu"] == u["adavu"] for s in path[-4:]):
+        terms["repetition"] += 0.65
+    if any(s["unit"]["adavu"] == u["adavu"] for s in path[-3:-1]):
+        terms["repetition"] += 0.25
+    if any(s["unit"]["source_stem"] == u["source_stem"] for s in path[-3:]):
+        terms["repetition"] += 0.30
+    # Keep motifs available, but do not forget the identical recording when it
+    # drops out of the short family/source recency window. A bounded soft cost
+    # still allows repeats if compatible alternatives fail musical/pose checks.
+    if any(s["unit"]["unit_id"] == u["unit_id"] for s in path[-3:]):
+        terms["repetition"] += 0.08
+    distant_uses = sum(s["unit"]["unit_id"] == u["unit_id"] for s in path[:-3])
+    terms["reused_excerpt"] = min(4.2, 2.2 * distant_uses)
+    if len(path) >= 2 and u["source_stem"] == prev["unit"]["source_stem"] == path[-2]["unit"]["source_stem"]:
+        terms["repetition"] += 0.9
+    terms["mudra_repeat"] = mudra_weight * 0.20 * len(set(prev["mudra_labels"]).intersection(item["mudra_labels"]))
+    return terms
 
 
 def _build_beat_locked_warp(
@@ -499,14 +639,12 @@ def _blend_boundary_symmetric(
     # Blend left side (tail approaching join -> midpoint)
     for k in range(left_len):
         idx = join_idx - left_len + k
-        w = 0.5 * (1.0 - math.cos(math.pi * (k + 1) / (left_len + 1))) * 0.5
-        # Smooth ramp up to 0.5 at join_idx-1
+        # Smooth ramp up to the averaged join target.
         alpha = (k + 1) / (left_len + 1)
         ease = 0.5 * (1.0 - math.cos(math.pi * alpha)) * 0.5
         cur_p = np.asarray(frames[idx]["pose_world"], dtype=float)
         frames[idx]["pose_world"] = np.round((1.0 - ease * 2) * cur_p + (ease * 2) * p_mid, 4).tolist()
         frames[idx]["travel_x"] = round((1.0 - ease * 2) * float(frames[idx]["travel_x"]) + (ease * 2) * tx_mid, 4)
-        _ = w
 
     # Blend right side (midpoint -> head departing join)
     for k in range(right_len):
@@ -516,6 +654,34 @@ def _blend_boundary_symmetric(
         cur_p = np.asarray(frames[idx]["pose_world"], dtype=float)
         frames[idx]["pose_world"] = np.round((1.0 - ease) * cur_p + ease * p_mid, 4).tolist()
         frames[idx]["travel_x"] = round((1.0 - ease) * float(frames[idx]["travel_x"]) + ease * tx_mid, 4)
+
+    # The live rig uses these scalar channels for vertical root movement and
+    # contact independently of pose_world. A smooth body with a discontinuous
+    # ankle/jump signal still jolts at the seam. Never move a sampled ground
+    # contact or turn a clearly airborne original sample into a new contact.
+    for key in ("jump_y", "foot_l_y", "foot_r_y"):
+        prev_height = f_prev.get(key)
+        next_height = f_next.get(key)
+        if not all(isinstance(v, (int, float)) and math.isfinite(v) for v in (prev_height, next_height)):
+            continue
+        midpoint = (float(prev_height) + float(next_height)) * 0.5
+        for idx, progress in (
+            [(join_idx - left_len + k, (k + 1) / (left_len + 1)) for k in range(left_len)]
+            + [(join_idx + k, (right_len - k) / (right_len + 1)) for k in range(right_len)]
+        ):
+            h = frames[idx].get(key)
+            if not isinstance(h, (int, float)) or not math.isfinite(h):
+                continue
+            contact_signal = key != "jump_y"
+            if contact_signal and h <= 0.055:
+                continue
+            ease = 0.5 * (1.0 - math.cos(math.pi * progress))
+            height = (1.0 - ease) * float(h) + ease * midpoint
+            if contact_signal:
+                height = max(0.055 + 0.0001, height)
+                if h > 0.085:
+                    height = max(0.085 + 0.0001, height)
+            frames[idx][key] = round(height, 4)
 
     # Symmetric hand & face expression crossfade ONLY over detected pairs (never invent missing signals!)
     for key in ("left_hand_rel", "right_hand_rel", "face_expr", "face_arkit"):
@@ -662,6 +828,10 @@ def _map_planned_foot_strikes(
     }
 
 
+class NoMatchingPhrasesError(RuntimeError):
+    """The song grid or selection constraints prevent scheduling a phrase."""
+
+
 def plan_choreography(
     audio_analysis: dict[str, Any],
     catalogue: dict[str, Any],
@@ -713,9 +883,19 @@ def plan_choreography(
         song_intensity=affect.get("intensity_score"),
         tala_beats=tala_beats,
         nadai=nadai_info,
+        inferred_sam=audio_analysis.get("sam_source") == "auto_onset_heuristic" and not verified_beats_list,
+        root=root,
+        percussive_onsets=audio_analysis.get("perc_onsets_s"),
+        strong_onsets=audio_analysis.get("strong_onsets_s"),
     )
     if not schedule:
-        raise RuntimeError("No matching phrase units available in catalogue for the song beat grid.")
+        if len(song_beats) < 2:
+            raise NoMatchingPhrasesError(
+                "Planning needs at least two beats. Check the offset and tempo or try a longer recording."
+            )
+        raise NoMatchingPhrasesError(
+            "No matching phrase units for this song. Try more adavu families or fewer exclusions."
+        )
 
     # Single uniform constant-FPS grid spanning [first scheduled beat, last scheduled beat]
     t_grid_start = float(schedule[0]["target_beats_s"][0])
@@ -733,10 +913,27 @@ def plan_choreography(
     for item_i, item in enumerate(schedule):
         unit = item["unit"]
         mpath = root / unit["motion_path"]
-        if unit["motion_path"] not in motion_cache:
-            motion_cache[unit["motion_path"]] = json.loads(mpath.read_text(encoding="utf-8"))
-        full_frames = motion_cache[unit["motion_path"]]["frames"]
-        u_frames = full_frames[unit["start_frame"] : unit["end_frame"] + 1]
+        try:
+            if unit["motion_path"] not in motion_cache:
+                motion_cache[unit["motion_path"]] = json.loads(mpath.read_text(encoding="utf-8"))
+            full_frames = motion_cache[unit["motion_path"]]["frames"]
+            start, end = unit["start_frame"], unit["end_frame"]
+            if not 0 <= start < end < len(full_frames):
+                raise ValueError("invalid frame range")
+            u_frames = full_frames[start:end + 1]
+            times = np.asarray([f["t"] for f in u_frames], dtype=float)
+            if not np.isfinite(times).all() or not np.all(np.diff(times) > 0):
+                raise ValueError("invalid motion timestamps")
+            for key, count in (("pose_world", 33), ("left_hand_rel", 21), ("right_hand_rel", 21)):
+                points = [f[key] for f in u_frames if key == "pose_world" or f.get(key) is not None]
+                if points:
+                    values = np.asarray(points, dtype=float)
+                    if values.shape != (len(points), count, 3) or not np.isfinite(values).all():
+                        raise ValueError(key)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            raise NoMatchingPhrasesError(
+                f"Cannot render {unit['unit_id']}. Source motion is missing or invalid."
+            ) from exc
         u_t0 = float(u_frames[0]["t"])
 
         win_end_t = float(item["target_beats_s"][-1])
@@ -745,7 +942,7 @@ def plan_choreography(
         else:
             end_idx = min(n_grid, int(np.searchsorted(grid_times, win_end_t, side="left")))
         if end_idx <= cursor_idx:
-            continue
+            raise NoMatchingPhrasesError(f"Frame rate too low to render {unit['unit_id']}.")
 
         slice_times = grid_times[cursor_idx:end_idx]
         next_start_tx = float(u_frames[0].get("travel_x") or 0.0)
@@ -804,7 +1001,14 @@ def plan_choreography(
     # Apply symmetric boundary smoothing after full constant-FPS frame assembly
     half_win = max(2, blend_frames // 2)
     for b_idx in boundary_indices:
-        _blend_boundary_symmetric(all_frames, b_idx, half_win=half_win)
+        a = np.asarray(all_frames[b_idx - 1]["pose_world"], dtype=float)
+        b = np.asarray(all_frames[b_idx]["pose_world"], dtype=float)
+        gap = float(np.sqrt(np.mean(np.sum((a - b) ** 2, axis=-1))))
+        # Give a larger pose change a little more screen time, not a hard
+        # snap at the join. The auto-extension is capped at 80 ms on either
+        # side and never changes a phrase beat or a sampled grounded contact.
+        extension = min(0.08, max(0., gap - 0.22) * 0.18)
+        _blend_boundary_symmetric(all_frames, b_idx, half_win=half_win + round(extension * fps))
 
     # Apply learned conditional PyTorch temporal motion refinement when available
     refinement_info: dict[str, Any] = {"applied": False, "model": None, "refined_frames": 0}
@@ -874,6 +1078,21 @@ def plan_choreography(
         "duration_s": duration_s,
         "n_frames": len(all_frames),
         "phrase_count": len(schedule),
+        "sequence_search": {
+            "method": "beat partition and beam search",
+            "cost": round(sum(s["total_cost"] for s in schedule), 6),
+            "full_units": sum(len(s["src_beats_s"]) == len(s["unit"]["beat_times_s"]) for s in schedule),
+        },
+        "phrase_plan": [
+            {
+                **{key: value for key, value in s.items() if key != "unit"},
+                "unit_id": s["unit"]["unit_id"],
+                "adavu": s["unit"]["adavu"],
+                "source_stem": s["unit"]["source_stem"],
+                "cropped": len(s["src_beats_s"]) < len(s["unit"]["beat_times_s"]),
+            }
+            for s in schedule
+        ],
         "adavus_used": sorted({s["unit"]["adavu"] for s in schedule}),
         "source_stems_used": sorted({s["unit"]["source_stem"] for s in schedule}),
         "frame_quantization_check_ms": frame_quantization,

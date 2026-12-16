@@ -14,12 +14,65 @@ from fastapi.testclient import TestClient
 ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(ROOT / "backend"))
 
-from app.audio.analyzer import SR, analyze_audio  # noqa: E402
+from app.audio.analyzer import SR, analyze_audio, section_changes  # noqa: E402
 from app.catalogue.builder import build_catalogue, extract_clean_segments  # noqa: E402
 from app import main as app_main  # noqa: E402
 from app.main import create_app  # noqa: E402
 from app.motion.preview import render_choreography_video  # noqa: E402
-from app.planner.choreographer import plan_choreography  # noqa: E402
+from app.planner.choreographer import (  # noqa: E402
+    NoMatchingPhrasesError, _blend_boundary_symmetric, _join_cost, _rhythm_match,
+    _window_rhythm, plan_choreography,
+)
+
+
+def test_equal_tempo_phrase_rank_reacts_to_percussion_texture_and_accent() -> None:
+    beats = [0., .5, 1., 1.5, 2.]
+    sparse = _window_rhythm(beats, np.asarray([0., .5, 1., 1.5]), np.asarray([0.]))
+    busy = _window_rhythm(beats, np.arange(0., 2., .19), np.asarray([0., .5, 1.]))
+    assert sparse is not None and busy is not None
+    assert sparse["texture"] == "steady"
+    assert busy["texture"] == "busy"
+    lo = np.asarray([0., 1.])
+    hi = np.asarray([0., .5, 1.])
+    assert _rhythm_match(sparse, lo)[0] < _rhythm_match(sparse, hi)[0]
+    assert _rhythm_match(busy, hi)[0] < _rhythm_match(busy, lo)[0]
+    aligned, evidence = _rhythm_match(busy, hi)
+    assert evidence and evidence["matched_accents"] == 3
+    assert aligned < _rhythm_match(busy, hi + .19)[0]
+    assert _window_rhythm(beats, np.asarray([.2]), np.asarray([])) is None
+    assert _rhythm_match(None, hi) == (0., None)
+
+
+def test_join_penalizes_the_identical_excerpt_even_after_the_recency_window() -> None:
+    original = {"unit": {"unit_id": "take-a/phrase-1", "source_stem": "take-a", "adavu": "Nattadavu"}, "mudra_labels": []}
+    alternate = {"unit": {"unit_id": "take-a/phrase-2", "source_stem": "take-a", "adavu": "Nattadavu"}, "mudra_labels": []}
+    intervening = {"unit": {"unit_id": "other/phrase-1", "source_stem": "other", "adavu": "ParavalAdavu"}, "mudra_labels": []}
+    older = [original] + [intervening] * 6
+    cost = _join_cost(older, original, None, None, 0.0, 0.0)
+    alternate_cost = _join_cost(older, alternate, None, None, 0.0, 0.0)
+    assert cost["reused_excerpt"] > 2.0
+    assert alternate_cost["reused_excerpt"] == 0.0
+    assert _join_cost([original] * 9, original, None, None, 0.0, 0.0)["reused_excerpt"] == 4.2
+
+
+def test_vertical_join_eases_discontinuity_without_creating_or_moving_contact() -> None:
+    frames = [
+        {
+            "pose_world": [[0., 0., 0.]] * 33, "travel_x": 0.0,
+            "jump_y": .01 if i < 5 else .21,
+            "foot_l_y": .02 if i < 5 else .42,
+            "foot_r_y": .30 if i < 5 else .22,
+            "left_hand_rel": None, "face_expr": None,
+        }
+        for i in range(10)
+    ]
+    _blend_boundary_symmetric(frames, 5, half_win=3)
+    assert 0.0 < abs(frames[5]["jump_y"] - frames[4]["jump_y"]) < .08
+    assert 0.085 < frames[5]["foot_l_y"] < .35
+    assert all(p["foot_l_y"] == .02 for p in frames[:5])
+    assert all(p["foot_l_y"] > .085 for p in frames[5:])
+    assert (frames[0]["jump_y"], frames[-1]["jump_y"]) == (.01, .21)
+    assert all(f["left_hand_rel"] is None and f["face_expr"] is None for f in frames)
 
 
 def _make_synthetic_project(tmp_path: Path) -> Path:
@@ -101,6 +154,72 @@ def _make_synthetic_project(tmp_path: Path) -> Path:
         (tmp_path / "data" / "audio" / f"{stem}_analysis.json").write_text(json.dumps(analysis), encoding="utf-8")
 
     return tmp_path
+
+
+@pytest.mark.parametrize(("options", "message"), [
+    ({"tala": "unknown"}, "Unsupported tala"),
+    ({"allowed_adavus": "Nattadavu"}, "No matching phrase"),
+    ({"offset_ms": "10000"}, "two beats"),
+])
+def test_generation_rejects_unusable_settings(tmp_path: Path, options: dict[str, str], message: str):
+    proj = _make_synthetic_project(tmp_path)
+    build_catalogue(proj, target_phrase_beats=4, workers=1)
+    client = TestClient(create_app(root=proj))
+    wav = tmp_path / "Nattadavu1.wav"
+    samples = np.zeros(6 * SR, dtype=np.float32)
+    samples[SR // 2::SR // 2] = 1
+    sf.write(wav, samples, SR)
+    response = client.post(
+        "/api/choreography/generate",
+        files={"file": (wav.name, wav.read_bytes(), "audio/wav")},
+        data={"use_demucs": "false", **options},
+    )
+    assert response.status_code == 422
+    assert message in response.json()["detail"]
+    assert not list((proj / "data" / "output").glob("*"))
+    assert not list((proj / "data" / ".tmp").glob("*"))
+
+
+def test_sections_drive_executable_plan(tmp_path: Path):
+    project = _make_synthetic_project(tmp_path)
+    catalogue = build_catalogue(project, target_phrase_beats=8, workers=1)
+    energy = [0.1] * 5 + [0.7] * 9
+    assert not section_changes([0.1] * 5 + [1.] + [0.1] * 8, [1.] * 14)
+    assert list(section_changes([0.1] * 14, [1.] * 5 + [4.] * 9)) == [5]
+    changes = section_changes(energy, [1.] * 14)
+    assert list(changes) == [5]
+    beats = [dict(time_s=i / 2, energy=e, is_sam=i % 8 == 0,
+                  is_section_start=i in changes) for i, e in enumerate(energy)]
+    analysis = dict(beats=beats, bpm_median=120, tala_beats=8)
+    result = plan_choreography(analysis, catalogue, root=project)
+    plan = result["phrase_plan"]
+    assert result["sequence_search"]["cost"] == pytest.approx(sum(p["total_cost"] for p in plan))
+    assert result["sequence_search"]["full_units"] == sum(not p["cropped"] for p in plan)
+    assert [p["song_beat_start_idx"] for p in plan if p["section_start"]] == [5]
+    assert plan[0]["target_energy"] < plan[1]["target_energy"]
+    assert plan[0]["cropped"]
+    assert plan[1]["cost_terms"]["pose"] == 0
+    assert plan[-1]["song_beat_end_idx"] == 13
+    for a, b in zip(plan, plan[1:]):
+        assert a["target_beats_s"][-1] == b["target_beats_s"][0]
+    for p in plan:
+        assert sum(p["cost_terms"].values()) == pytest.approx(p["total_cost"])
+        assert len(p["src_beats_s"]) == len(p["target_beats_s"])
+    assert len(plan) == result["phrase_count"]
+
+
+def test_corrupt_upload_and_missing_motion(tmp_path: Path):
+    project = _make_synthetic_project(tmp_path)
+    catalogue = build_catalogue(project, target_phrase_beats=4, workers=1)
+    client = TestClient(create_app(root=project))
+    response = client.post("/api/choreography/generate", files={"file": ("broken.wav", b"broken")},
+                           data={"use_demucs": "false"})
+    assert response.status_code == 422
+    assert "decode" in response.json()["detail"]
+    for unit in catalogue["units"]:
+        unit["motion_path"] = "missing.json"
+    with pytest.raises(NoMatchingPhrasesError, match="Cannot render"):
+        plan_choreography({"beats": [{"time_s": 0}, {"time_s": 0.5}]}, catalogue, root=project)
 
 
 def test_extract_clean_segments_splits_gaps_and_checks_hands():
@@ -214,7 +333,7 @@ def test_catalogue_planner_api_and_render_end_to_end(tmp_path: Path):
     with wav.open("rb") as fh:
         r_gen = client.post(
             "/api/choreography/generate",
-            files={"file": ("Nattadavu1.wav", fh, "audio/wav")},
+            files={"file": ("recordings/Nattadavu1.wav", fh, "audio/wav")},
             data={"tala": "adi", "use_demucs": "false", "fps": "30", "include_unconfirmed": "false"},
         )
     assert r_gen.status_code == 200
@@ -239,6 +358,8 @@ def test_catalogue_planner_api_and_render_end_to_end(tmp_path: Path):
     assert r_demo_info.status_code == 200 and r_demo_info.json()["available"] is True
     assert client.get("/api/demo-audio").content == b"demo-fixture"
     jobs_summary = client.get("/api/jobs").json()
+    assert r_get.json()["audio_analysis"]["source_file"] == wav.name
+    assert jobs_summary[0]["source_file"] == wav.name
     job_ids = [j["job_id"] for j in jobs_summary]
     assert body["job_id"] in job_ids
     assert next(j for j in jobs_summary if j["job_id"] == body["job_id"])["source_available"] is True
@@ -421,3 +542,52 @@ def test_generation_rolls_back_a_failed_save(
     assert retained.read_text(encoding="utf-8") == '{"job_id":"prior","phrase_count":3}'
     assert [job["job_id"] for job in client.get("/api/jobs").json()] == ["prior"]
     assert not any((project / "data" / ".tmp").iterdir())
+
+
+
+def test_realignment_saves_new_session_without_reanalyzing_or_changing_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    project = _make_synthetic_project(tmp_path)
+    catalogue = build_catalogue(project)
+    assert catalogue["units"]
+    calls = []
+
+    def fake_analyze(path, **_settings):
+        calls.append(path)
+        beats = [
+            {"index": i, "time_s": .12 + .5 * i, "is_sam": i % 8 == 0, "tala_pos": i % 8 + 1}
+            for i in range(12)
+        ]
+        return {
+            "bpm_median": 120., "tala": "Adi", "tala_beats": 8, "duration_s": 6.,
+            "beats": beats, "beat_count": len(beats), "first_sam_index": 0,
+            "offset_ms": 0., "perc_onsets_s": [.12, .63, 1.13, 1.62, 2.11, 2.62],
+        }, np.zeros(2), 22050
+
+    monkeypatch.setattr(app_main, "analyze_audio", fake_analyze)
+    client = TestClient(create_app(root=project))
+    retained = b"audio bytes retained during this isolated fixture"
+    initial = client.post(
+        "/api/choreography/generate",
+        files={"file": ("controlled.wav", retained, "audio/wav")},
+        data={"tala": "adi", "allowed_adavus": "Nattadavu,ThaiyaThaihiAdavu", "seed": 15, "use_demucs": False},
+    )
+    assert initial.status_code == 200, initial.text
+    original_id = initial.json()["job_id"]
+    original = client.get(f"/api/choreography/{original_id}").json()
+    assert client.post(f"/api/choreography/{original_id}/realign", json={"delta_ms": 251}).status_code == 422
+    shifted = client.post(f"/api/choreography/{original_id}/realign", json={"delta_ms": 50})
+    assert shifted.status_code == 200, shifted.text
+    changed_id = shifted.json()["job_id"]
+    assert changed_id != original_id and len(calls) == 1
+    changed = client.get(f"/api/choreography/{changed_id}").json()
+    assert changed["audio_analysis"]["beats"][0]["time_s"] == .17
+    assert changed["audio_analysis"]["offset_ms"] == 50
+    assert changed["audio_analysis"]["perc_onsets_s"] == original["audio_analysis"]["perc_onsets_s"]
+    assert changed["generation_recipe"] == original["generation_recipe"]
+    assert changed["grid_realignment"] == {"parent_job_id": original_id, "delta_ms": 50}
+    assert changed["beat_source"] == "unverified"
+    assert client.get(f"/api/choreography/{original_id}").json() == original
+    assert client.get(f"/api/media/{original_id}/source").content == retained
+    assert client.get(f"/api/media/{changed_id}/source").content == retained

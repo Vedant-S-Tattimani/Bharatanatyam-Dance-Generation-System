@@ -1,5 +1,6 @@
 import { memo, useId, useState, type KeyboardEvent } from 'react';
 import { EnginePanel } from '@/studio/EnginePanel';
+import type { BeatAlignmentActions } from '@/studio/BeatAlignment';
 import { PhrasesPanel } from '@/studio/PhrasesPanel';
 import { RecordingPanel } from '@/studio/RecordingPanel';
 import type { ChoreographyJob, PhraseSegment } from '@/lib/types';
@@ -18,9 +19,10 @@ interface InspectorProps {
   currentIndex: number;
   onSeek: (time: number) => void;
   initialTab?: Tab;
+  beatAlignment?: BeatAlignmentActions;
 }
 
-export const Inspector = memo(function Inspector({ job, segments, currentIndex, onSeek, initialTab = 'phrases' }: InspectorProps) {
+export const Inspector = memo(function Inspector({ job, segments, currentIndex, onSeek, initialTab = 'phrases', beatAlignment }: InspectorProps) {
   const [tab, setTab] = useState<Tab>(initialTab);
   const baseId = useId();
 
@@ -70,8 +72,8 @@ export const Inspector = memo(function Inspector({ job, segments, currentIndex, 
         {tab === 'phrases' && (
           <PhrasesPanel segments={segments} currentIndex={currentIndex} onSeek={onSeek} />
         )}
-        {tab === 'recording' && <RecordingPanel job={job} />}
-        {tab === 'engine' && <EnginePanel job={job} />}
+        {tab === 'recording' && <RecordingPanel job={job} beatAlignment={beatAlignment} />}
+        {tab === 'engine' && <EnginePanel job={job} segments={segments} onSeek={onSeek} />}
       </div>
     </div>
   );

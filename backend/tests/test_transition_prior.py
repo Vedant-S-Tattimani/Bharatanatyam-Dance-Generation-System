@@ -153,6 +153,33 @@ class _StubJoinPrior:
         return [1.0 if u["unit_id"] == "b" else 0.0 for u in candidates]
 
 
+def test_future_join_changes_opening_and_keeps_complete_units() -> None:
+    beats = [{"time_s": i / 2, "is_sam": i in (3, 11)} for i in range(17)]
+    a, b = _unit("a"), _unit("b")
+    a["bpm"], b["bpm"] = 120., 105.
+    a["end_pose"] = [[2., 0., 0.]] * 12
+    first = _select_unit_sequence([a, b], beats[:9], 120., inferred_sam=True)
+    assert first[0]["unit"]["unit_id"] == "a"
+    plan = _select_unit_sequence([a, b], beats, 120., inferred_sam=True)
+    assert [p["unit"]["unit_id"] for p in plan] == ["b", "a"]
+    assert all(p["src_beats_s"] == p["unit"]["beat_times_s"] for p in plan)
+    assert plan == _select_unit_sequence([a, b], beats, 120., inferred_sam=True)
+    locked = _select_unit_sequence([a, b], beats, 120., inferred_sam=False)
+    assert [p["song_beat_start_idx"] for p in locked] == [0, 3, 11]
+
+
+def test_strike_scoring_prefers_aligned_contacts_over_empty_and_offbeat() -> None:
+    beats = [{"time_s": i / 2} for i in range(9)]
+    units = [_unit(name) for name in ("empty", "late", "aligned")]
+    for u in units:
+        u["bpm"] = 120.
+    units[1]["foot_strikes"] = [{"time_s": 0.18}, {"time_s": 3.82}]
+    units[2]["foot_strikes"] = [{"time_s": i / 2} for i in range(1, 8)]
+    plan = _select_unit_sequence(units, beats, 120.)
+    assert plan[0]["unit"]["unit_id"] == "aligned"
+    assert plan[0]["cost_terms"]["strikes"] == 0.
+
+
 def test_recorded_join_prior_changes_later_phrase_choice() -> None:
     beats = [
         {"time_s": round(i * 0.5, 4), "is_sam": i == 0, "tala_pos": (i % 8) + 1}

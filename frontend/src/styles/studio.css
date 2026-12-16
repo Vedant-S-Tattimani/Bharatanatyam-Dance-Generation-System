@@ -2408,3 +2408,5 @@
   .stage:not(.is-fullscreen) .stage__motion-head { align-self: end; }
   .stage:not(.is-fullscreen) .stage__motion-note { grid-column: 1; grid-row: 2; align-self: start; }
 }
+
+.beat-alignment__buttons { display: flex; flex-wrap: wrap; gap: 0.35rem; }

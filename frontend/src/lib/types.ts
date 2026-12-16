@@ -233,7 +233,7 @@ export interface AudioAnalysis {
   tempo_scale: number;
   offset_ms: number;
   bpm_median: number;
-  first_sam_index: number;
+  first_sam_index: number | null;
   sam_source: string;
   beat_count: number;
   onset_count: number;
@@ -253,6 +253,7 @@ export interface AudioAnalysis {
       confidence: number;
     };
     cadence_count?: number;
+    section_changes?: Array<{ beat_index: number; time_s: number; energy_delta: number; onsets_per_beat_delta: number }>;
   };
   nadai?: {
     gati: string;
@@ -353,7 +354,32 @@ export interface FrameQuantizationCheck {
   max_ms: number;
 }
 
+export interface PlannedPhrase {
+  unit_id: string;
+  adavu: string;
+  source_stem: string;
+  target_beats_s: number[];
+  src_beats_s: number[];
+  section_start: boolean;
+  is_sam_start: boolean;
+  cropped: boolean;
+  window_bpm: number;
+  target_energy: number | null;
+  audio_rhythm?: {
+    texture: 'sparse' | 'steady' | 'busy';
+    onsets_per_beat: number;
+    accented_beats: number;
+    target_strikes_per_beat: number;
+    source_strikes_per_beat: number | null;
+    matched_accents: number | null;
+  } | null;
+  cost_terms: Record<string, number>;
+  total_cost: number;
+}
+
 export interface ChoreographyJob {
+  sequence_search?: { method: string; cost: number; full_units: number };
+  phrase_plan?: PlannedPhrase[];
   job_id: string;
   audio_analysis: AudioAnalysis;
   song_bpm: number;
@@ -379,10 +405,14 @@ export interface ChoreographyJob {
   timeline_events: TimelineEvent[];
   frames: MotionFrame[];
   source_available?: boolean;
+  generation_recipe?: Record<string, unknown>;
+  grid_realignment?: { parent_job_id: string; delta_ms: number };
 }
 
 /** The synchronous POST response omits audio_analysis; the client fetches the full job afterwards. */
 export interface GenerationResponse {
+  sequence_search?: ChoreographyJob['sequence_search'];
+  phrase_plan?: PlannedPhrase[];
   job_id: string;
   song_bpm: number;
   tala: string;

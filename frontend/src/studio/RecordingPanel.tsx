@@ -1,11 +1,14 @@
 import { Info } from 'lucide-react';
 import { formatDecimal, formatPercent, formatTime, prettyLabel, titleCase } from '@/lib/format';
 import { TALAS, type ChoreographyJob } from '@/lib/types';
+import { BeatAlignment, type BeatAlignmentActions } from './BeatAlignment';
 
-export function RecordingPanel({ job }: { job: ChoreographyJob }) {
+export function RecordingPanel({ job, beatAlignment }: { job: ChoreographyJob; beatAlignment?: BeatAlignmentActions }) {
   const analysis = job.audio_analysis;
   const tala = TALAS.find((option) => option.value === analysis.tala);
   const intensity = Number(job.affect.intensity_score);
+  const sectionChanges = analysis.musical_patterns.section_changes?.length ?? 0;
+  const rhythmWindows = job.phrase_plan?.filter((p) => p.audio_rhythm).length ?? 0;
 
   return (
     <div className="panel-stack">
@@ -21,20 +24,22 @@ export function RecordingPanel({ job }: { job: ChoreographyJob }) {
           <div><dt>Length</dt><dd>{formatTime(analysis.duration_s)}</dd></div>
           <div><dt>Sample rate</dt><dd>{analysis.sample_rate.toLocaleString()} Hz</dd></div>
           <div>
-            <dt>Tala</dt>
+            <dt>Selected tala</dt>
             <dd>{tala ? `${tala.label} · ${tala.beats} beats` : titleCase(analysis.tala)}</dd>
           </div>
           {analysis.nadai && (
             <div>
-              <dt>Nadai</dt>
-              <dd>{titleCase(analysis.nadai.gati)} · {analysis.nadai.subdivision} sub-beats</dd>
+              <dt>Estimated nadai</dt>
+              <dd>{analysis.nadai.confidence > 0 ? titleCase(analysis.nadai.gati) : 'Default'} · {analysis.nadai.subdivision} sub-beats</dd>
             </div>
           )}
           <div><dt>Detected tempo</dt><dd>{formatDecimal(job.song_bpm, 1)} BPM</dd></div>
           <div><dt>Beats tracked</dt><dd>{analysis.beat_count.toLocaleString()}</dd></div>
-          <div><dt>First sam</dt><dd>{analysis.first_sam_index + 1} · {analysis.sam_source}</dd></div>
+          {sectionChanges > 0 && <div><dt>Estimated section changes</dt><dd>{sectionChanges}</dd></div>}
+          {rhythmWindows > 0 && <div><dt>Phrases scored against percussion</dt><dd>{rhythmWindows}</dd></div>}
+          <div><dt>First sam</dt><dd>{analysis.first_sam_index === null ? 'Not in this excerpt' : analysis.first_sam_index + 1} · {analysis.sam_source}</dd></div>
           {typeof analysis.musical_patterns.cadence_count === 'number' && analysis.musical_patterns.cadence_count > 0 && (
-            <div><dt>Korvai cadences</dt><dd>{analysis.musical_patterns.cadence_count}</dd></div>
+            <div><dt>Likely rhythmic cadences</dt><dd>{analysis.musical_patterns.cadence_count}</dd></div>
           )}
           <div><dt>Beat source</dt><dd>{titleCase(job.beat_source)}</dd></div>
           <div><dt>Percussion</dt><dd>{prettyLabel(analysis.separation_backend)}</dd></div>
@@ -48,6 +53,8 @@ export function RecordingPanel({ job }: { job: ChoreographyJob }) {
         </dl>
         <p className="panel-note">{analysis.separation_detail}</p>
       </section>
+
+      {beatAlignment && job.beat_source !== 'source_video_aligned' && <BeatAlignment key={job.job_id} job={job} actions={beatAlignment} />}
 
       <section className="panel-block" aria-labelledby="affect-heading">
         <h3 className="panel-block__title" id="affect-heading">Affect estimate</h3>

@@ -29,6 +29,30 @@ class UnreadableAudioError(ValueError):
     """No usable samples could be decoded from an upload."""
 
 
+def section_changes(energy: list[float], density: list[float]) -> dict[int, dict[str, float]]:
+    """Compare three complete beat intervals per side, suppressing nearby peaks."""
+    # The final beat's interval may be truncated by the end of the recording.
+    candidates = {}
+    for i in range(3, len(energy) - 3):
+        def contrast(values: list[float], index: int) -> float:
+            return float(np.mean(values[index:index + 3]) - np.mean(values[index - 3:index]))
+
+        de, dd = contrast(energy, i), contrast(density, i)
+        score = abs(de) + 0.08 * min(abs(dd), 3)
+        # Require sustained evidence on both sides, ignoring isolated accents.
+        if score >= 0.16 and (
+            abs(np.median(energy[i:i + 3]) - np.median(energy[i - 3:i])) >= 0.10
+            or abs(np.median(density[i:i + 3]) - np.median(density[i - 3:i])) >= 2
+        ):
+            candidates[i] = dict(score=round(score, 4), energy_delta=round(de, 4),
+                                 onsets_per_beat_delta=round(dd, 4))
+    selected: dict[int, dict[str, float]] = {}
+    for i in sorted(candidates, key=lambda k: -candidates[k]["score"]):
+        if all(j not in selected for j in range(i - 3, i + 4)):
+            selected[i] = candidates[i]
+    return selected
+
+
 def _extract_audio_to_wav(media_path: Path, out_wav: Path, sr: int = SR) -> None:
     """Extract mono WAV from audio or video file using ffmpeg when needed."""
     video_upload = media_path.suffix.lower() in {".mp4", ".mov", ".mkv", ".webm"}
@@ -377,14 +401,23 @@ def analyze_audio(
     duration_s = float(len(y_mix) / sr) if sr > 0 else 0.0
 
     onset_env = librosa.onset.onset_strength(y=y_perc, sr=sr, hop_length=HOP)
+    perc_onsets = librosa.onset.onset_detect(onset_envelope=onset_env, sr=sr, hop_length=HOP, units="time")
     tempo_est, beat_frames = librosa.beat.beat_track(
         onset_envelope=onset_env,
         sr=sr,
         hop_length=HOP,
         units="frames",
+        trim=False,
     )
     raw_beats = librosa.frames_to_time(beat_frames, sr=sr, hop_length=HOP)
     raw_beats = _snap_beats_to_percussive_onsets(raw_beats, onset_env, sr=sr, hop=HOP)
+    # Global strength trimming can discard an entire quiet passage. Bound the
+    # grid by detected attacks so extrapolated beats do not fill silent edges.
+    if len(perc_onsets):
+        raw_beats = raw_beats[(raw_beats >= perc_onsets[0] - 0.08) &
+                              (raw_beats <= perc_onsets[-1] + 0.08)]
+    else:
+        raw_beats = raw_beats[:0]
     octave_note = "disabled"
     if use_tempo_octave_check:
         raw_beats, octave_note = _apply_tempo_octave_check(raw_beats, onset_env, y_perc=y_perc, sr=sr, hop=HOP)
@@ -414,7 +447,6 @@ def analyze_audio(
     tala_positions = ((idx - first_sam) % tala.beats) + 1 if len(beat_times) else np.array([], dtype=int)
 
     # Onsets and RMS energy curve
-    perc_onsets = librosa.onset.onset_detect(y=y_perc, sr=sr, hop_length=HOP, units="time")
     if len(perc_onsets) and len(onset_env):
         onset_f = np.clip(librosa.time_to_frames(perc_onsets, sr=sr, hop_length=HOP), 0, len(onset_env) - 1)
         onset_vals = onset_env[onset_f]
@@ -529,7 +561,13 @@ def analyze_audio(
         tempo_stability = round(float(max(0.0, 1.0 - np.std(ibis_all) / max(float(np.mean(ibis_all)), 1e-4))), 4)
     else:
         tempo_stability = 1.0
+    changes = section_changes(beat_energies, beat_densities)
     musical_patterns = {
+        "section_method": "three-beat RMS and onset-density contrast (heuristic)",
+        "section_changes": [
+            {"beat_index": i, "time_s": round(float(beat_times[i]), 4), **changes[i]}
+            for i in sorted(changes)
+        ],
         "tempo_stability": tempo_stability,
         "brightness_mean": brightness_mean,
         "dynamic_range": round(energy_peak - energy_mean, 4),
@@ -548,6 +586,7 @@ def analyze_audio(
             "tala_pos": int(tala_positions[i]),
             "is_sam": bool(tala_positions[i] == 1),
             "is_cadence_end": i in cadence_sam_set,
+            "is_section_start": i in changes,
             "local_bpm": round(float(local_bpms[i]), 2),
             "energy": round(beat_energies[i], 4),
         })

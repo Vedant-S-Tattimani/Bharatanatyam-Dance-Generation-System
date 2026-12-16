@@ -178,3 +178,7 @@ Observed in this workspace after the final implementation edits:
 See the [Bhairavi preview and evaluation](docs/nritya-bhairavi-evaluation.md)
 for the optional local dancer export, video soundtrack uploads, the static
 mudra experiment, and what a real choreography dataset must include.
+
+## Prototype features and demo review
+
+See the [feature register and before/after demo audit](docs/nritya-prototype-feature-register.md) for audio-conditioned planning, manual beat correction, and the next priorities.

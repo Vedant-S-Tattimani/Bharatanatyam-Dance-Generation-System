@@ -40,6 +40,27 @@ def _make_click_song(tmp_path: Path, bpm: float = 120.0, duration_s: float = 8.0
     return wav_path, beat_times
 
 
+def test_quiet_passages_survive_loud_middle(tmp_path: Path):
+    samples = np.zeros(16 * SR)
+    t = np.arange(SR // 2) / SR
+    for i in range(31):
+        start = (i + 1) * SR // 2
+        gain = 0.9 if 10 <= i < 21 else 0.16
+        pitch = [220, 277, 330, 415, 330, 277, 247, 220][i % 8]
+        samples[start:start + len(t)] = gain * (
+            0.35 * np.sin(2 * np.pi * t * pitch) * np.exp(-3 * t)
+            + 0.65 * np.sin(2 * np.pi * t * 990) * np.exp(-60 * t)
+        )
+    song = tmp_path / "contrast.wav"
+    sf.write(song, samples, SR)
+    analysis, _, _ = analyze_audio(song, use_demucs=False)
+    beats = analysis["beats"]
+    assert np.allclose([b["time_s"] for b in beats], np.arange(0.5, 16, 0.5), atol=0.06)
+    changes = analysis["musical_patterns"]["section_changes"]
+    assert [c["beat_index"] for c in changes] == [10, 21]
+    assert [b["index"] for b in beats if b["is_section_start"]] == [10, 21]
+
+
 def test_tala_defaults_to_adi_8_beats():
     tala = get_tala("Adi Tala")
     assert tala.name == "Adi"

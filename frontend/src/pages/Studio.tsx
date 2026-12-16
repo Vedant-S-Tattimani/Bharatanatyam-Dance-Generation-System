@@ -25,6 +25,7 @@ import {
   getDemoFile,
   getDemoInfo,
   getJob,
+  realignJob,
   sourceMediaUrl,
 } from '@/lib/api';
 import { decodeAudioFile, loadAudioPeaksUrl, trimAudioFile } from '@/lib/audio';
@@ -438,6 +439,35 @@ export default function Studio() {
       if (abortRef.current === controller) abortRef.current = null;
     }
   }, [applyJob, file, job, pauseAudio, phase, settings]);
+
+  const readAlignmentPlayhead = useCallback(() => audioRef.current?.currentTime ?? 0, [audioRef]);
+
+  const applyGridOffset = useCallback(async (deltaMs: number) => {
+    if (!job?.generation_recipe || job.source_available !== true || busy || recording) return;
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    startedAtRef.current = performance.now();
+    setElapsed(0);
+    setError(null);
+    pauseAudio();
+    setPhase('analyzing');
+    try {
+      const result = await realignJob(job.job_id, deltaMs, controller.signal);
+      const adjusted = await getJob(result.job_id, controller.signal);
+      if (!controller.signal.aborted) applyJob(adjusted);
+    } catch (cause) {
+      setPhase('ready');
+      if (!(cause instanceof DOMException && cause.name === 'AbortError')) setError(errorMessage(cause));
+    } finally {
+      if (abortRef.current === controller) abortRef.current = null;
+    }
+  }, [applyJob, busy, job, pauseAudio, recording]);
+  const beatAlignment = useMemo(() => ({
+    readPlayhead: readAlignmentPlayhead,
+    apply: (deltaMs: number) => void applyGridOffset(deltaMs),
+    disabled: busy || recording || !audioReady,
+  }), [applyGridOffset, audioReady, busy, readAlignmentPlayhead, recording]);
 
   const cancelGeneration = useCallback(() => {
     abortRef.current?.abort();
@@ -975,6 +1005,7 @@ export default function Studio() {
               setMobileDetailsOpen(false);
             }}
             initialTab={detailTab}
+            beatAlignment={beatAlignment}
           />
         </Dialog>
       )}
@@ -1139,6 +1170,7 @@ export default function Studio() {
                 segments={segments}
                 currentIndex={currentIndex}
                 onSeek={seek}
+                beatAlignment={beatAlignment}
               />
             ) : (
               uploadCard
