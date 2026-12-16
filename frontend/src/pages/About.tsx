@@ -25,7 +25,7 @@ const PIPELINE = [
     number: '02',
     title: 'Retrieve recorded phrases',
     tag: 'Retrieved',
-    body: 'The catalogue stores clean segments of recorded adavu motion with boundary poses, beat times, foot strikes, and genuine hand landmarks where MediaPipe found them. The planner selects whole phrases — it does not synthesise poses.',
+    body: 'The catalogue stores clean segments of recorded adavu motion with boundary poses, beat times, foot strikes, and genuine hand landmarks where MediaPipe found them. The planner arranges and retimes those recorded phrases to fit the chosen rhythm.',
     artefact: 'Confirmed phrase units with boundary poses, beat times, and hand coverage',
   },
   {
@@ -93,16 +93,14 @@ export default function About() {
     <div className="about-page">
       <section className="about-head shell" aria-labelledby="about-title">
         <Reveal className="about-head__copy">
-          <Eyebrow>Technology &amp; about</Eyebrow>
+          <Eyebrow>[ 03 ] / About</Eyebrow>
           <h1 className="display-1" id="about-title">
-            The method,
+            Inside
             <br />
-            <em>in the open.</em>
+            <em>Nritya.</em>
           </h1>
           <p className="section__lede">
-            NATYA AI is a research prototype, not a generative model of dance. It retrieves
-            recorded movement, aligns it to music, and shows its work. This page describes what is
-            measured, what is modelled, and what remains unresolved.
+            Nritya arranges recorded Bharatanatyam movements to fit your music. Follow the process from the first detected beat to a dancer on the 3D stage.
           </p>
           <div className="about-head__status">
             <p>
@@ -129,8 +127,9 @@ export default function About() {
         <Reveal className="about-head__media" delay={0.08}>
           <Photo
             photo={aboutPhoto}
-            caption
-            sizes="(max-width: 900px) 92vw, 38vw"
+            credit={false}
+            priority
+            sizes="(max-width: 760px) 92vw, 44vw"
             objectPosition="50% 32%"
           />
         </Reveal>
@@ -139,11 +138,11 @@ export default function About() {
       <section className="section section--tinted" aria-labelledby="pipeline-heading">
         <div className="shell">
           <Reveal className="section__head">
-            <Eyebrow>Pipeline</Eyebrow>
+            <Eyebrow>[ 01 ] / Pipeline</Eyebrow>
             <h2 className="display-2" id="pipeline-heading">
-              Four transformations,
+              From sound
               <br />
-              <em>each visible in the studio.</em>
+              <em>to stage.</em>
             </h2>
           </Reveal>
           <div className="pipeline">
@@ -166,9 +165,9 @@ export default function About() {
 
       <section className="section shell" aria-labelledby="models-heading">
         <Reveal className="section__head">
-          <Eyebrow>Models on record</Eyebrow>
+          <Eyebrow>[ 02 ] / Models on record</Eyebrow>
           <h2 className="display-2" id="models-heading">
-            Metrics with their scope attached.
+            Model results.
           </h2>
           <p className="section__lede">
             These values are read live from <code>/api/model-info</code>. When an artifact is
@@ -274,12 +273,12 @@ export default function About() {
       <section className="section section--charcoal" aria-labelledby="limits-heading">
         <div className="shell">
           <Reveal className="section__head">
-            <Eyebrow>Limits</Eyebrow>
+            <Eyebrow>[ 03 ] / Limits</Eyebrow>
             <h2 className="display-2 display-2--light" id="limits-heading">
-              What this is not.
+              Current limits.
             </h2>
             <p className="section__lede section__lede--light">
-              A research preview earns trust by naming its edges. These are the edges.
+              Use the scores to compare phrases. A dance teacher can judge how well the steps fit the music and tradition.
             </p>
           </Reveal>
           <ul className="limits-list">
@@ -300,9 +299,9 @@ export default function About() {
 
       <section className="section shell" id="credits" aria-labelledby="credits-heading">
         <Reveal className="section__head">
-          <Eyebrow>Credits &amp; licences</Eyebrow>
+          <Eyebrow>[ 04 ] / Credits &amp; licences</Eyebrow>
           <h2 className="display-2" id="credits-heading">
-            Made from other people&rsquo;s work.
+            Credits.
           </h2>
           <p className="section__lede">
             The movement, photographs, fonts, and libraries in this build carry their own terms.
@@ -358,10 +357,11 @@ export default function About() {
           <div className="credits__block">
             <h3>Typefaces</h3>
             <p>
+              <a href="/fonts/ANTON_LICENSE.txt" target="_blank" rel="noreferrer">Anton</a>,{' '}
               <a href="/fonts/NEWSREADER_LICENSE.txt" target="_blank" rel="noreferrer">Newsreader</a>{' '}
               and{' '}
               <a href="/fonts/MANROPE_LICENSE.txt" target="_blank" rel="noreferrer">Manrope</a>{' '}
-              are self-hosted under the SIL Open Font License. No runtime font request is made.
+              are self-hosted under the SIL Open Font License. Fonts load locally.
             </p>
           </div>
         </div>
@@ -369,7 +369,7 @@ export default function About() {
         <div className="photo-credits">
           <div className="photo-credits__head">
             <h3>Performance photography</h3>
-            <p>Eight photographs from Wikimedia Commons, self-hosted with attribution.</p>
+            <p>Performance photography from Wikimedia Commons, self-hosted with attribution.</p>
           </div>
           <ul className="photo-credits__list">
             {photos.map((photo) => (

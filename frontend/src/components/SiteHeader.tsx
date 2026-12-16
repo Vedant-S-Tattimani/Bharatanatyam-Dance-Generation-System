@@ -1,101 +1,53 @@
 import { useEffect, useRef, useState } from 'react';
-import { Link, NavLink, useLocation } from 'react-router-dom';
-import { Menu, X } from 'lucide-react';
+import { NavLink, useLocation } from 'react-router-dom';
+import { ArrowRight, ArrowUpRight, Menu, X } from 'lucide-react';
 import { Logo } from '@/components/Logo';
-import { Button } from '@/components/Button';
 
-const NAV = [
+const pages = [
   { to: '/studio', label: 'Studio' },
-  { to: '/library', label: 'Movement library' },
-  { to: '/about', label: 'Technology' },
+  { to: '/library', label: 'Library' },
+  { to: '/about', label: 'About' },
 ];
 
 export function SiteHeader() {
   const [open, setOpen] = useState(false);
+  const toggle = useRef<HTMLButtonElement>(null);
   const location = useLocation();
-  const menuRef = useRef<HTMLDivElement>(null);
-  const toggleRef = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
     setOpen(false);
-  }, [location.pathname]);
+  }, [location]);
 
   useEffect(() => {
     if (!open) return;
-    const onKeyDown = (event: KeyboardEvent) => {
+    const close = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         setOpen(false);
-        toggleRef.current?.focus();
+        toggle.current?.focus();
       }
     };
-    document.addEventListener('keydown', onKeyDown);
-    return () => document.removeEventListener('keydown', onKeyDown);
+    document.addEventListener('keydown', close);
+    return () => document.removeEventListener('keydown', close);
   }, [open]);
 
   return (
-    <header className="site-header">
-      <div className="shell site-header__inner">
-        <Logo />
-
-        <nav className="site-nav" aria-label="Primary">
-          <ul className="site-nav__list">
-            {NAV.map((item) => (
-              <li key={item.to}>
-                <NavLink
-                  to={item.to}
-                  className={({ isActive }) => `site-nav__link${isActive ? ' is-active' : ''}`}
-                >
-                  {item.label}
-                </NavLink>
-              </li>
-            ))}
-          </ul>
-        </nav>
-
-        <div className="site-header__actions">
-          <Button to="/studio" size="sm" className="site-header__cta">
-            Open studio
-          </Button>
-          <button
-            ref={toggleRef}
-            type="button"
-            className="menu-toggle"
-            aria-expanded={open}
-            aria-controls="mobile-menu"
-            aria-label={open ? 'Close menu' : 'Open menu'}
-            onClick={() => setOpen((value) => !value)}
-          >
-            {open ? <X aria-hidden="true" size={20} /> : <Menu aria-hidden="true" size={20} />}
-          </button>
-        </div>
-      </div>
-
-      <div
-        id="mobile-menu"
-        ref={menuRef}
-        className={`mobile-menu${open ? ' is-open' : ''}`}
-        hidden={!open}
-      >
-        <nav aria-label="Mobile primary">
-          <ul className="mobile-menu__list">
-            {NAV.map((item) => (
-              <li key={item.to}>
-                <NavLink
-                  to={item.to}
-                  className={({ isActive }) => `mobile-menu__link${isActive ? ' is-active' : ''}`}
-                >
-                  {item.label}
-                </NavLink>
-              </li>
-            ))}
-            <li>
-              <Link to="/studio" className="mobile-menu__cta">
-                Open the studio
-              </Link>
-            </li>
-          </ul>
-        </nav>
-      </div>
+    <header className="mast shell" onBlur={event => {
+      if (!event.currentTarget.contains(event.relatedTarget)) setOpen(false);
+    }}>
+      <Logo />
+      <button type="button" ref={toggle} aria-controls="navigation" aria-expanded={open}
+        aria-label={open ? 'Close navigation' : 'Open navigation'}
+        className="mast-toggle" onClick={() => setOpen((previous) => !previous)}>
+        {open ? <>Close <X /></> : <>Menu <Menu /></>}
+      </button>
+      <nav id="navigation" aria-label="Primary" className={open ? 'mast-links expanded' : 'mast-links'}>
+        {pages.map(({ to, label }, i) => (
+          <NavLink key={to} to={to} onClick={() => setOpen(false)}>
+            <span aria-hidden="true">0{i + 1} / {i === 0 ? <ArrowUpRight /> : <ArrowRight />}</span>
+            <strong>{label}</strong>
+          </NavLink>
+        ))}
+      </nav>
     </header>
   );
 }

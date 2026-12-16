@@ -2,6 +2,13 @@ import { describe, expect, it } from 'vitest';
 import { computeMasterClockStep, computePllPhaseCorrection } from './useAudioPlayer';
 
 describe('useAudioPlayer deterministic clock math', () => {
+  it('discards startup latency while the audio clock is still at zero', () => {
+    const input = { baseMediaS: 0, basePerfMs: 100, nowMs: 360, playbackRate: 1, totalDurationS: 8, loop: false };
+    const held = computeMasterClockStep({ ...input, waitingForAudioStart: true });
+    expect(held.nextTimeS).toBe(0);
+    expect(computeMasterClockStep({ ...input, basePerfMs: held.basePerfMs, nowMs: 376 }).nextTimeS).toBeCloseTo(0.016);
+  });
+
   it('advances smoothly at 1x, 0.5x, and 1.5x playback rates without drift', () => {
     const step1 = computeMasterClockStep({
       baseMediaS: 1.0,

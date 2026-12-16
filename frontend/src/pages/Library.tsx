@@ -1,6 +1,6 @@
 import { useDeferredValue, useEffect, useMemo, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import { ArrowDown, Search, SlidersHorizontal } from 'lucide-react';
+import { ArrowDown, ArrowUpRight, Search, SlidersHorizontal } from 'lucide-react';
 import { Button } from '@/components/Button';
 import { Photo } from '@/components/Photo';
 import { Reveal } from '@/components/Reveal';
@@ -110,24 +110,22 @@ export default function Library() {
     <div className="library-page">
       <section className="library-head shell" aria-labelledby="library-title">
         <Reveal className="library-head__copy">
-          <Eyebrow>Movement library</Eyebrow>
+          <Eyebrow>[ 02 ] / Catalogue</Eyebrow>
           <h1 className="display-1" id="library-title">
-            The phrases
+            Movement
             <br />
-            <em>behind the stage.</em>
+            <em>library.</em>
           </h1>
           <p className="section__lede">
-            Every record here is a performed phrase from the local adavu dataset, indexed by
-            family, duration, beat count, and hand coverage. The studio retrieves and re-times
-            these phrases; it does not invent them.
+            Search recorded adavu phrases by family. Open a phrase to compare its poses, duration, beat count and hand coverage.
           </p>
           <div className="library-head__stats" aria-label="Catalogue figures">
             <div>
-              <span className="library-stat__value">{totalUnits.toLocaleString()}</span>
-              <span className="library-stat__label">phrases in view</span>
+              <span className="library-stat__value">{data ? filtered.length.toLocaleString() : '—'}</span>
+              <span className="library-stat__label">matching phrases</span>
             </div>
             <div>
-              <span className="library-stat__value">{familyTotal}</span>
+              <span className="library-stat__value">{data ? familyTotal : '—'}</span>
               <span className="library-stat__label">adavu families</span>
             </div>
             <div>
@@ -141,8 +139,9 @@ export default function Library() {
         <Reveal className="library-head__media" delay={0.08}>
           <Photo
             photo={performanceTwoPhoto}
-            caption
-            sizes="(max-width: 900px) 92vw, 38vw"
+            credit={false}
+            priority
+            sizes="(max-width: 760px) 92vw, 44vw"
             objectPosition="50% 30%"
           />
         </Reveal>
@@ -264,7 +263,7 @@ export default function Library() {
               className={`unit-grid${loading ? ' is-updating' : ''}`}
               aria-busy={loading}
             >
-              {shown.map((unit) => (
+              {shown.map((unit, index) => (
                 <article className="unit-card" key={unit.unit_id}>
                   <button
                     type="button"
@@ -274,6 +273,8 @@ export default function Library() {
                     onClick={() => setSelected(unit)}
                   />
                   <div className="unit-card__pose">
+                    <span className="unit-card__index" aria-hidden="true">[ {String(index + 1).padStart(3, '0')} ]</span>
+                    <ArrowUpRight className="unit-card__arrow" size={17} aria-hidden="true" />
                     <PoseFigure pose={unit.start_pose} label={`Boundary pose for ${prettyAdavu(unit.adavu)}`} />
                     {!unit.confirmed && <span className="unit-card__flag">Unconfirmed</span>}
                   </div>

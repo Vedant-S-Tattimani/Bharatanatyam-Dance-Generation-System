@@ -2,47 +2,6 @@
    Shared chrome: brand, buttons, header, footer, photography, dialogs, states
    -------------------------------------------------------------------------- */
 
-/* Brand ------------------------------------------------------------------ */
-
-.brand {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.55rem;
-  flex: none;
-  color: var(--ink);
-}
-
-.brand__mark {
-  width: 27px;
-  height: 27px;
-  flex: none;
-}
-
-.brand__word {
-  font-family: var(--sans);
-  font-size: 0.92rem;
-  font-weight: 700;
-  letter-spacing: 0.17em;
-  line-height: 1;
-}
-
-.brand__ai {
-  margin-left: 0.35em;
-  color: var(--bronze);
-  font-size: 0.7em;
-  font-weight: 650;
-  letter-spacing: 0.18em;
-  vertical-align: 0.12em;
-}
-
-.site-footer .brand {
-  color: var(--ivory);
-}
-
-.site-footer .brand__mark {
-  color: var(--ivory);
-}
-
 /* Buttons ---------------------------------------------------------------- */
 
 .btn {
@@ -181,119 +140,6 @@
 .icon-btn--dark:hover {
   background: rgba(244, 237, 226, 0.08);
   color: var(--ivory);
-}
-
-/* Header ----------------------------------------------------------------- */
-
-.site-header {
-  position: sticky;
-  top: 0;
-  z-index: 60;
-  border-bottom: 1px solid var(--line);
-  background: var(--bg);
-}
-
-.site-header__inner {
-  display: flex;
-  align-items: center;
-  gap: 2.5rem;
-  min-height: 72px;
-}
-
-.site-nav {
-  margin-left: auto;
-}
-
-.site-nav__list {
-  display: flex;
-  align-items: center;
-  gap: 2rem;
-}
-
-.site-nav__link {
-  position: relative;
-  display: inline-block;
-  padding: 0.4rem 0;
-  color: var(--muted);
-  font-size: 0.77rem;
-  font-weight: 600;
-  letter-spacing: 0.01em;
-  transition: color 160ms var(--ease);
-}
-
-.site-nav__link::after {
-  content: "";
-  position: absolute;
-  left: 0;
-  right: 100%;
-  bottom: 0;
-  height: 1px;
-  background: var(--bronze);
-  transition: right 220ms var(--ease);
-}
-
-.site-nav__link:hover,
-.site-nav__link.is-active {
-  color: var(--ink);
-}
-
-.site-nav__link:hover::after,
-.site-nav__link.is-active::after {
-  right: 0;
-}
-
-.site-header__actions {
-  display: flex;
-  align-items: center;
-  gap: 0.6rem;
-}
-
-.menu-toggle {
-  display: none;
-  align-items: center;
-  justify-content: center;
-  width: 40px;
-  height: 40px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
-  background: transparent;
-  color: var(--ink);
-}
-
-.mobile-menu {
-  border-top: 1px solid var(--line);
-  background: var(--bg);
-  padding: 0.5rem 0 1.5rem;
-}
-
-.mobile-menu__list {
-  width: min(var(--shell), calc(100% - 40px));
-  margin-inline: auto;
-  display: flex;
-  flex-direction: column;
-}
-
-.mobile-menu__link {
-  display: block;
-  padding: 1rem 0;
-  border-bottom: 1px solid var(--line);
-  font-family: var(--serif);
-  font-size: 1.45rem;
-  letter-spacing: -0.01em;
-}
-
-.mobile-menu__link.is-active {
-  color: var(--bronze);
-}
-
-.mobile-menu__cta {
-  display: inline-flex;
-  margin-top: 1.25rem;
-  padding: 0.85rem 1.2rem;
-  background: var(--ink);
-  color: var(--bg);
-  font-size: 0.8rem;
-  font-weight: 650;
 }
 
 /* Footer ----------------------------------------------------------------- */
@@ -571,9 +417,9 @@
 
 /* Dark dialogs carry studio content -------------------------------------- */
 
-.upload-dialog .dialog__panel,
-.details-dialog .dialog__panel {
-  background: #171411;
+.dialog__panel.upload-dialog,
+.dialog__panel.details-dialog {
+  background: var(--charcoal-2);
   border-color: var(--dark-line);
   color: var(--ivory);
 }

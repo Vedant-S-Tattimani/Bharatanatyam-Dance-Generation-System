@@ -148,6 +148,15 @@ export function estimateHandDepthScale(frames: MotionFrame[]): number {
   return clamp(median, 0.05, 1);
 }
 
+/** Landmark timestamps are absolute in the upload. Hold the endpoints outside the beat grid. */
+export function playbackDuration(job: ChoreographyJob): number {
+  const audioSeconds = Number(job.audio_analysis?.duration_s);
+  if (job.beat_source !== 'source_video_aligned' && Number.isFinite(audioSeconds) && audioSeconds > 0) {
+    return audioSeconds;
+  }
+  return Number(job.duration_s) || 0;
+}
+
 export function buildSegments(job: ChoreographyJob): PhraseSegment[] {
   // timeline_events holds one planned step per beat; is_phrase_start marks the
   // first step of each retrieved phrase. Grouping by that flag keeps the
@@ -156,7 +165,7 @@ export function buildSegments(job: ChoreographyJob): PhraseSegment[] {
   const starts = job.timeline_events.filter((event) => event.is_phrase_start);
   const source = starts.length > 0 ? starts : job.timeline_events;
   const events = [...source].sort((a, b) => a.time_s - b.time_s);
-  const duration = Number(job.duration_s) || Number(job.audio_analysis?.duration_s) || 0;
+  const duration = playbackDuration(job);
   return events.map((event, index) => {
     const next = events[index + 1];
     const fallbackEnd = duration > event.time_s ? duration : event.time_s + 1;

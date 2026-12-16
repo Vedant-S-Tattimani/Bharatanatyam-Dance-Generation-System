@@ -1,7 +1,4 @@
-/* --------------------------------------------------------------------------
-   NATYA AI — foundations
-   Warm paper, deep charcoal, muted bronze. Editorial serif + quiet sans.
-   -------------------------------------------------------------------------- */
+/* Shared type and colour tokens */
 
 @font-face {
   font-family: "Newsreader";
@@ -28,32 +25,32 @@
 }
 
 :root {
-  --bg: #f7f4ee;
-  --bg-deep: #f1ece3;
-  --paper: #fcfaf6;
-  --ink: #171512;
-  --ink-soft: #37322c;
-  --muted: #6f675c;
-  --muted-2: #928a7e;
-  --line: rgba(23, 21, 18, 0.13);
-  --line-strong: rgba(23, 21, 18, 0.24);
-  --bronze: #9a6b3f;
-  --bronze-strong: #7c5330;
-  --bronze-light: #d6af7e;
-  --bronze-soft: #e9dbc9;
-  --charcoal: #141210;
-  --charcoal-2: #1d1916;
-  --ivory: #f4ede2;
-  --dark-line: rgba(244, 237, 226, 0.14);
-  --dark-muted: rgba(244, 237, 226, 0.62);
-  --success: #476b51;
-  --danger: #8f3c30;
+  --bg: #f5f1ea;
+  --bg-deep: #ede9e1;
+  --paper: #fffcf6;
+  --ink: #001d25;
+  --ink-soft: #1e3539;
+  --muted: #455150;
+  --muted-2: #676969;
+  --line: #001d252b;
+  --line-strong: #001d2540;
+  --bronze: #bb2429;
+  --bronze-strong: #94131b;
+  --bronze-light: #ff7871;
+  --bronze-soft: #ffd4ce;
+  --charcoal: #001d25;
+  --charcoal-2: #102b31;
+  --ivory: #f5f1ea;
+  --dark-line: #f5f1ea40;
+  --dark-muted: #f5f1eac2;
+  --success: #246f51;
+  --danger: #aa2020;
   --serif: "Newsreader", "Iowan Old Style", "Palatino Linotype", Georgia, serif;
   --sans: "Manrope", "Avenir Next", "Segoe UI", Helvetica, Arial, sans-serif;
   --mono: "SFMono-Regular", "Cascadia Mono", Consolas, monospace;
   --shell: 1240px;
   --ease: cubic-bezier(0.22, 1, 0.36, 1);
-  --radius: 2px;
+  --radius: 0;
 }
 
 *,

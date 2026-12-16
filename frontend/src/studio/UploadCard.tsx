@@ -89,7 +89,7 @@ export function UploadCard({
         <div>
           <p className="eyebrow eyebrow--dark">New recording</p>
           <h2 className="upload-card__title" id="upload-heading">
-            {file ? 'Ready when you are' : 'Bring a piece of music'}
+            {file ? 'Ready to play.' : 'Add music.'}
           </h2>
         </div>
         <span className="upload-card__badge">Audio only</span>
@@ -148,7 +148,7 @@ export function UploadCard({
           <div>
             <p className="demo-row__label">No recording at hand?</p>
             <p className="demo-row__note">
-              The bundled excerpt is the same clip the engine uses for its own checks.
+              Try a short excerpt from the movement library.
             </p>
           </div>
           {demoAvailable === true ? (

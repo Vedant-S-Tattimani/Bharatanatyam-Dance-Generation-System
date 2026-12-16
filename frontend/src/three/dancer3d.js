@@ -7,12 +7,15 @@ import {
   POSE_SMOOTH_TAU_S,
   smoothLinearStep,
   smoothingAlpha,
+  contactFootLift,
+  crossedLanding,
+  readFootLift,
+  resolvePoseStep,
 } from './contact';
 
 const TORSO_TO_METERS = 0.46;
 // A pose-time jump larger than this is a seek/loop, not real motion. 0.18 s is
 // over 5 frames at 30 fps, well above normal playback jitter.
-const POSE_RESYNC_JUMP_S = 0.18;
 const UP = new THREE.Vector3(0, 1, 0);
 const Z_AXIS = new THREE.Vector3(0, 0, 1);
 const FOOT_INDICES = [27, 28, 29, 30, 31, 32];
@@ -140,8 +143,8 @@ const springStates = {
   braid_2: { rx: 0, rz: 0, vx: 0, vz: 0 },
   braid_3: { rx: 0, rz: 0, vx: 0, vz: 0 },
 };
-let prevFootLY = 0;
-let prevFootRY = 0;
+let prevFootLY = null;
+let prevFootRY = null;
 let stampPulseL = 0;
 let stampPulseR = 0;
 let lastFrameTime = 0;
@@ -815,14 +818,9 @@ function updateGlbSkeleton(rig, extracted, frame, opts) {
   const rootX = Number(extracted.rootX) || 0;
   const dtS = Number(opts.dtS) || 0.033;
   const snapContacts = Boolean(opts.snap);
-  const flRaw = Number(frame.foot_l_y);
-  const frRaw = Number(frame.foot_r_y);
-  // `foot_l_y`/`foot_r_y` are the extractor's torso-unit lift signal. Older jobs
-  // may omit them; fall back to the landmark-height comparison used before, mapped
-  // to conservative heights (grounded / clearly lifted) so contact stays conservative.
   const footHeights = {
-    L: Number.isFinite(flRaw) ? flRaw : (pts[27].y <= pts[28].y + 0.03 ? 0.02 : 0.2),
-    R: Number.isFinite(frRaw) ? frRaw : (pts[28].y <= pts[27].y + 0.03 ? 0.02 : 0.2),
+    L: contactFootLift(frame.foot_l_y, pts[27].y, pts[28].y, jumpY),
+    R: contactFootLift(frame.foot_r_y, pts[28].y, pts[27].y, jumpY),
   };
 
   for (const [sideTag, hIdx, kIdx, aIdx, fIdx] of [
@@ -960,15 +958,14 @@ function updateFrame(frame, opts = {}) {
   if (!ready || !dancer) return;
 
   const frameT = Number(frame.t) || 0;
-  const rawDelta = Math.abs(frameT - lastFrameTime);
-  // A large forward/backward jump is a seek, a loop or a new job -- not motion.
-  // Settle every filter in one step so the requested pose is shown immediately.
-  const snap = !smoothedPoints || !Number.isFinite(rawDelta) || rawDelta > POSE_RESYNC_JUMP_S;
-  const dt = snap ? 0 : clamp(rawDelta, 0.001, 0.1);
-  lastFrameTime = frameT;
-
+  const { snap, held, dtS: dt } = resolvePoseStep(lastFrameTime, frameT, !smoothedPoints || Boolean(opts.snap));
+  if (held) {
+    renderer.render(scene, camera);
+    return;
+  }
   const extracted = extractPoints(frame, dt, snap);
   if (!extracted) return;
+  lastFrameTime = frameT;
 
   const { pts, hipCenter, kneeCenter, rootX } = extracted;
   const beatPulse = clamp(Number(opts.beatPulse) || 0, 0, 1);
@@ -1005,14 +1002,15 @@ function updateFrame(frame, opts = {}) {
   }
 
   // Foot-strike & Tala beat pulse ripples on the stage floor
-  const flY = Number(frame.foot_l_y) || 0;
-  const frY = Number(frame.foot_r_y) || 0;
+  const flY = readFootLift(frame.foot_l_y);
+  const frY = readFootLift(frame.foot_r_y);
   if (snap) {
-    prevFootLY = flY;
-    prevFootRY = frY;
+    stampPulseL = 0;
+    stampPulseR = 0;
+  } else {
+    if (crossedLanding(prevFootLY, flY)) stampPulseL = 1;
+    if (crossedLanding(prevFootRY, frY)) stampPulseR = 1;
   }
-  if (prevFootLY > 0.10 && flY <= 0.075) stampPulseL = 1.0;
-  if (prevFootRY > 0.10 && frY <= 0.075) stampPulseR = 1.0;
   prevFootLY = flY;
   prevFootRY = frY;
   stampPulseL = Math.max(0, stampPulseL - dt * 3.0);
@@ -1122,14 +1120,16 @@ async function loadHumanGlb() {
           pm.sheenRoughness = 0.42;
           pm.sheenColor = new THREE.Color(0xff9aa8);
         } else if (m.name === 'SkinFace' || m.name === 'SkinBody') {
-          pm.sheen = 0.24;
-          pm.sheenRoughness = 0.68;
+          // Soft, broad highlights keep the face and body from reading like polished plastic.
+          pm.roughness = Math.max(pm.roughness, 0.58);
+          pm.sheen = 0.12;
+          pm.sheenRoughness = 0.74;
           pm.sheenColor = new THREE.Color(0xffcfb4);
-          pm.clearcoat = 0.04;
+          pm.clearcoat = 0.02;
           pm.clearcoatRoughness = 0.65;
         } else if (m.name === 'Eye') {
-          pm.clearcoat = 0.92;
-          pm.clearcoatRoughness = 0.06;
+          pm.clearcoat = 0.48;
+          pm.clearcoatRoughness = 0.14;
         }
         obj.castShadow = !isAlphaCard;
         obj.receiveShadow = !isAlphaCard;
@@ -1290,8 +1290,8 @@ function dispose() {
   for (const s of Object.values(springStates)) {
     s.rx = 0; s.rz = 0; s.vx = 0; s.vz = 0;
   }
-  prevFootLY = 0;
-  prevFootRY = 0;
+  prevFootLY = null;
+  prevFootRY = null;
   stampPulseL = 0;
   stampPulseR = 0;
   lastFrameTime = 0;

@@ -9,6 +9,7 @@ import {
   beatAt,
   beatPulseAt,
   buildSegments,
+  playbackDuration,
   durationModeSeconds,
   estimateHandDepthScale,
   findFrameAtTime,
@@ -133,6 +134,14 @@ describe('buildSegments', () => {
       duration_s: duration,
       audio_analysis: { duration_s: duration },
     }) as unknown as ChoreographyJob;
+
+  it('retains the song tail without extending fixed-duration recorded clips', () => {
+    const song = job([timelineEvent(0.5, 'Natta')], 7);
+    song.audio_analysis.duration_s = 8;
+    expect(playbackDuration(song)).toBe(8);
+    expect(buildSegments(song)[0]?.end).toBe(8);
+    expect(playbackDuration({ ...song, beat_source: 'source_video_aligned' })).toBe(7);
+  });
 
   it('sorts events and ends each phrase at the next phrase', () => {
     const segments = buildSegments(

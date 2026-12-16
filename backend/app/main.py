@@ -150,6 +150,23 @@ def _summary_from_job(job_id: str, data: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _persist_generated_job(out_dir: Path, job_id: str, result: dict[str, Any]) -> None:
+    """Publish the job last; history must never see a failed or half-written generation."""
+    job_path = out_dir / f"{job_id}.json"
+    summary_path = out_dir / f"{job_id}{SUMMARY_SUFFIX}"
+    try:
+        _write_json_atomic(summary_path, _summary_from_job(job_id, result))
+        _write_json_atomic(job_path, result)
+    except Exception:
+        for path in (job_path, summary_path):
+            for artifact in (path.with_name(path.name + ".tmp"), path):
+                try:
+                    artifact.unlink(missing_ok=True)
+                except OSError:
+                    logger.warning("Could not clean up incomplete job file %s", artifact.name, exc_info=True)
+        raise
+
+
 def _generation_response(result: dict[str, Any], analysis: dict[str, Any]) -> dict[str, Any]:
     return {
         "job_id": result["job_id"],
@@ -403,9 +420,17 @@ def create_app(
         if upload_stem:
             excluded_set.add(upload_stem)
 
+        owns_job_dir = False
         try:
+            if (
+                (out_dir / f"{job_id}.json").exists()
+                or (out_dir / f"{job_id}{SUMMARY_SUFFIX}").exists()
+                or tmp_media.exists()
+            ):
+                raise HTTPException(status_code=409, detail="Please retry to allocate a new job ID.")
+            job_dir.mkdir(exist_ok=False)
+            owns_job_dir = True
             _save_upload(file, tmp_media)
-            job_dir.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(tmp_media, source_media)
             analysis, _, _ = analyze_audio(
                 tmp_media,
@@ -430,20 +455,26 @@ def create_app(
                 transition_prior=transition_prior if transition_prior.available else None,
                 motion_refiner=motion_refiner if motion_refiner.available else None,
             )
+            result = {"job_id": job_id, "audio_analysis": analysis, **choreo}
+            response = _generation_response(result, analysis)
+            _persist_generated_job(out_dir, job_id, result)
         except HTTPException:
-            shutil.rmtree(job_dir, ignore_errors=True)
+            if owns_job_dir:
+                shutil.rmtree(job_dir, ignore_errors=True)
             raise
         except Exception:
-            shutil.rmtree(job_dir, ignore_errors=True)
+            if owns_job_dir:
+                shutil.rmtree(job_dir, ignore_errors=True)
             logger.exception("Choreography generation failed for upload %s", file.filename)
             raise HTTPException(status_code=500, detail="Choreography generation failed; see server logs.")
         finally:
-            tmp_media.unlink(missing_ok=True)
+            if owns_job_dir:
+                try:
+                    tmp_media.unlink(missing_ok=True)
+                except OSError:
+                    logger.warning("Could not clean up temporary upload for job %s", job_id, exc_info=True)
 
-        result = {"job_id": job_id, "audio_analysis": analysis, **choreo}
-        _write_json_atomic(out_dir / f"{job_id}.json", result)
-        _write_json_atomic(out_dir / f"{job_id}{SUMMARY_SUFFIX}", _summary_from_job(job_id, result))
-        return _generation_response(result, analysis)
+        return response
 
     @app.get("/api/choreography/{job_id}")
     def get_choreography_job(job_id: str) -> dict[str, Any]:

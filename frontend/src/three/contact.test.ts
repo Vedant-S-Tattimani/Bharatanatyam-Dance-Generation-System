@@ -5,6 +5,10 @@ import {
   POSE_SMOOTH_TAU_S,
   smoothLinearStep,
   smoothingAlpha,
+  contactFootLift,
+  crossedLanding,
+  readFootLift,
+  resolvePoseStep,
 } from './contact';
 
 const DT = 1 / 30;
@@ -252,5 +256,41 @@ describe('FootContactSolver', () => {
     }
     expect(locked).toBe(false);
     expect(DEFAULT_FOOT_CONTACT_CONFIG.enterDwellS).toBeLessThan(0.2);
+  });
+});
+
+describe('recorded contact and playback discontinuities', () => {
+  it('distinguishes observed zero from missing, invalid, and serialized null height', () => {
+    expect(readFootLift(0)).toBe(0);
+    for (const height of [null, undefined, '', Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(readFootLift(height)).toBeNull();
+      expect(contactFootLift(height, 0.18, 0.07, 0)).toBe(0.2);
+      expect(contactFootLift(height, 0.07, 0.18, 0)).toBe(0.02);
+      expect(contactFootLift(height, 0.18, 0.18, 0.19)).toBe(0.2);
+    }
+  });
+
+  it('does not mark an impact until two real heights cross the thresholds', () => {
+    expect(crossedLanding(0.16, 0.01)).toBe(true);
+    expect(crossedLanding(0.16, null)).toBe(false);
+    expect(crossedLanding(null, 0.01)).toBe(false);
+    expect(crossedLanding(0.08, 0.01)).toBe(false);
+  });
+
+  it('snaps on small backward or intentional forward seeks without moving when time is held', () => {
+    expect(resolvePoseStep(1.7, 1.68)).toEqual({ snap: true, held: false, dtS: 0 });
+    expect(resolvePoseStep(1.7, 1.75, true)).toEqual({ snap: true, held: false, dtS: 0 });
+    expect(resolvePoseStep(1.7, 1.7)).toEqual({ snap: false, held: true, dtS: 0 });
+    expect(resolvePoseStep(1.7, 1.75).dtS).toBeCloseTo(0.05, 10);
+  });
+
+  it('does not count a normal toe-off as an over-stretched contact', () => {
+    const solver = new FootContactSolver();
+    pin(solver);
+    const result = solver.update({ ...UR, localX: UR.localX + 0.04 });
+    expect(result.event).toBe('release');
+    expect(solver.snapshot().releaseCount).toBe(1);
+    expect(solver.snapshot().stretchReleaseCount).toBe(0);
+    expect(solver.snapshot().forcedReleaseCount).toBe(0);
   });
 });

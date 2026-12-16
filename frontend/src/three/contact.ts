@@ -21,6 +21,35 @@
  * strict without producing visible pops.
  */
 
+/** Stop carrying momentum across seeks and never advance the filters on a held time. */
+export function resolvePoseStep(previousTime: number, time: number, reset = false) {
+  const delta = time - previousTime;
+  const snap = reset || !Number.isFinite(delta) || delta < -0.00001 || delta > 0.18;
+  const held = !snap && delta <= 0.00001;
+  return {
+    snap,
+    held,
+    dtS: snap || held ? 0 : clamp(delta, 0.001, 0.1),
+  };
+}
+
+/** Missing heights are not measured zero. Older frames can use relative ankle height for contact. */
+export function readFootLift(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) ? Math.max(0, value) : null;
+}
+
+export function contactFootLift(value: unknown, ankleM: number, otherAnkleM: number, jumpTorso: number): number {
+  const recorded = readFootLift(value);
+  if (recorded !== null) return recorded;
+  if (!Number.isFinite(ankleM) || !Number.isFinite(otherAnkleM) || jumpTorso > 0.085) return 0.2;
+  return ankleM <= otherAnkleM + 0.03 ? 0.02 : 0.2;
+}
+
+/** Decorative stage marks require two observed heights and cannot invent an impact through a gap. */
+export function crossedLanding(previous: number | null, current: number | null): boolean {
+  return previous !== null && current !== null && previous > 0.1 && current <= 0.075;
+}
+
 export type ContactEvent = 'lock' | 'release' | 'stretch-release' | 'forced-release';
 
 export interface FootContactConfig {
@@ -323,7 +352,7 @@ export class FootContactSolver {
       this.blendFromZ = this.z;
       this.releaseCount += 1;
       if (forced) this.forcedReleaseCount += 1;
-      else this.stretchReleaseCount += 1;
+      if (event === 'stretch-release') this.stretchReleaseCount += 1;
       return {
         x: this.x,
         z: this.z,

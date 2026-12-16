@@ -4,17 +4,17 @@ import { SiteHeader } from '@/components/SiteHeader';
 import { SiteFooter } from '@/components/SiteFooter';
 
 const TITLES: Record<string, string> = {
-  '/': 'NATYA AI — Where Music Becomes Movement',
-  '/studio': 'AI Dance Studio — NATYA AI',
-  '/library': 'Movement Library — NATYA AI',
-  '/about': 'Technology — NATYA AI',
+  '/': 'Nritya — Bharatanatyam Choreography Studio',
+  '/studio': 'AI Dance Studio — Nritya',
+  '/library': 'Movement Library — Nritya',
+  '/about': 'About — Nritya',
 };
 
 function ScrollManager() {
   const { pathname, hash } = useLocation();
 
   useEffect(() => {
-    document.title = TITLES[pathname] ?? 'Page not found — NATYA AI';
+    document.title = TITLES[pathname] ?? 'Page not found — Nritya';
   }, [pathname]);
 
   useEffect(() => {
@@ -44,7 +44,7 @@ export function Layout() {
       </a>
       <ScrollManager />
       <SiteHeader />
-      <main id="main" className={isStudio ? 'site-main site-main--studio' : 'site-main'}>
+      <main id="main" tabIndex={-1} className={isStudio ? 'site-main site-main--studio' : 'site-main'}>
         <Outlet />
       </main>
       {!isStudio && <SiteFooter />}

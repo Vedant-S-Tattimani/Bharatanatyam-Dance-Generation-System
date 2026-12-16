@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 
 import numpy as np
+import pytest
 import soundfile as sf
 from fastapi.testclient import TestClient
 
@@ -15,6 +16,7 @@ sys.path.insert(0, str(ROOT / "backend"))
 
 from app.audio.analyzer import SR, analyze_audio  # noqa: E402
 from app.catalogue.builder import build_catalogue, extract_clean_segments  # noqa: E402
+from app import main as app_main  # noqa: E402
 from app.main import create_app  # noqa: E402
 from app.motion.preview import render_choreography_video  # noqa: E402
 from app.planner.choreographer import plan_choreography  # noqa: E402
@@ -373,3 +375,49 @@ def test_planner_aligns_native_multi_tala_cycles_and_cadences(tmp_path: Path):
     starts = [ev["song_beat_index"] for ev in plan["timeline_events"] if ev["is_phrase_start"]]
     assert starts == [0, 6]
 
+
+
+@pytest.mark.parametrize("fail_summary", [True, False], ids=["summary-write", "job-write"])
+def test_generation_rolls_back_a_failed_save(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fail_summary: bool,
+) -> None:
+    project = _make_synthetic_project(tmp_path / "project")
+    build_catalogue(project, target_phrase_beats=4, workers=1)
+    outputs = project / "test-output"
+    outputs.mkdir()
+    retained = outputs / "prior.json"
+    retained.write_text('{"job_id":"prior","phrase_count":3}', encoding="utf-8")
+    client = TestClient(create_app(root=project, output_dir=outputs))
+
+    def fake_analysis(*args, **kwargs):
+        return {"source_file": "temporary.wav"}, None, None
+
+    def fake_plan(*args, **kwargs):
+        return {
+            "song_bpm": 120, "tala": "adi", "separation_backend": "fixture",
+            "beat_source": "fixture", "include_unconfirmed": False, "excluded_stems": [],
+            "fps": 30, "duration_s": 1, "n_frames": 2, "phrase_count": 1,
+            "phrase_plan": [], "sequence_search": {}, "adavus_used": [], "source_stems_used": [],
+            "frame_quantization_check_ms": {}, "planned_foot_strikes_vs_beats": {},
+            "transition_metrics": {}, "mudra_planning": {}, "transition_planning": {},
+            "timeline_events": [], "frames": [],
+        }
+
+    write_json = app_main._write_json_atomic
+
+    def failed_disk_write(path: Path, data: dict) -> None:
+        if path.name.endswith(app_main.SUMMARY_SUFFIX) == fail_summary:
+            path.with_name(path.name + ".tmp").write_text("incomplete", encoding="utf-8")
+            raise OSError("test storage failure")
+        write_json(path, data)
+
+    monkeypatch.setattr(app_main, "analyze_audio", fake_analysis)
+    monkeypatch.setattr(app_main, "plan_choreography", fake_plan)
+    monkeypatch.setattr(app_main, "_write_json_atomic", failed_disk_write)
+    response = client.post("/api/choreography/generate", files={"file": ("test.wav", b"fixture")})
+
+    assert response.status_code == 500
+    assert list(outputs.iterdir()) == [retained]
+    assert retained.read_text(encoding="utf-8") == '{"job_id":"prior","phrase_count":3}'
+    assert [job["job_id"] for job in client.get("/api/jobs").json()] == ["prior"]
+    assert not any((project / "data" / ".tmp").iterdir())

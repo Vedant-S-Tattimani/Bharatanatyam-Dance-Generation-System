@@ -23,15 +23,7 @@
     column-gap: 2.5rem;
   }
 
-  .grammar-item {
-    padding-right: 1.4rem;
-  }
 
-  .grammar-item + .grammar-item {
-    padding-left: 1.4rem;
-  }
-
-  .process__row,
   .pipeline__row {
     grid-template-columns: 2.5rem minmax(190px, 0.7fr) minmax(0, 1.3fr);
   }
@@ -44,36 +36,6 @@
 @media (max-width: 960px) {
   .shell {
     width: min(var(--shell), calc(100% - 44px));
-  }
-
-  .hero {
-    grid-template-columns: minmax(0, 1fr);
-    row-gap: 2.5rem;
-    padding-top: 3.25rem;
-  }
-
-  .hero__copy {
-    padding-top: 0;
-  }
-
-  .hero__title {
-    max-width: 13ch;
-  }
-
-  .hero__media {
-    max-width: 520px;
-  }
-
-  .hero__photo .photo__frame {
-    aspect-ratio: 4 / 4.2;
-  }
-
-  .hero__annotation {
-    bottom: 3.4rem;
-  }
-
-  .hero__stats {
-    margin-top: 1.5rem;
   }
 
   .section__head {
@@ -90,80 +52,22 @@
     padding-top: 0;
   }
 
-  .grammar-grid {
-    grid-template-columns: minmax(0, 1fr);
-    border-top: 0;
-  }
 
-  .grammar-item {
-    padding: 1.5rem 0;
-    border-top: 1px solid var(--line);
-  }
-
-  .grammar-item + .grammar-item {
-    border-left: 0;
-    padding-left: 0;
-  }
-
-  .grammar-item__title {
-    margin-top: 0.9rem;
-  }
-
-  .band__grid {
-    grid-template-columns: minmax(0, 1fr);
-    row-gap: 2.5rem;
-  }
-
-  .band__photo {
-    max-width: 560px;
-  }
-
-  .process__row,
   .pipeline__row {
     grid-template-columns: 2.4rem minmax(0, 1fr);
     gap: 0.35rem 1rem;
     padding: 1.4rem 0;
   }
 
-  .process__title-wrap,
+
   .pipeline__title-wrap {
     grid-column: 2;
   }
 
-  .process__body,
+
   .pipeline__body {
     grid-column: 2;
     margin-top: 0.45rem;
-  }
-
-  .split {
-    grid-template-columns: minmax(0, 1fr);
-    row-gap: 2.5rem;
-  }
-
-  .split__media {
-    max-width: 520px;
-  }
-
-  .split__media .photo__frame {
-    aspect-ratio: 4 / 4.1;
-  }
-
-  .metric-grid {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
-  .metric-card__note {
-    padding-top: 1rem;
-  }
-
-  .closing {
-    grid-template-columns: minmax(0, 1fr);
-    row-gap: 2.5rem;
-  }
-
-  .closing__media {
-    max-width: 460px;
   }
 
   .about-head,
@@ -231,18 +135,6 @@
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
-  .site-nav {
-    display: none;
-  }
-
-  .menu-toggle {
-    display: inline-flex;
-  }
-
-  .site-header__inner {
-    gap: 1.25rem;
-  }
-
   .site-footer__top {
     grid-template-columns: minmax(0, 1.4fr) repeat(2, minmax(0, 0.8fr));
     gap: 2.5rem;
@@ -267,43 +159,7 @@
     width: calc(100% - 36px);
   }
 
-  .site-header__inner {
-    min-height: 62px;
-  }
-
-  .brand__word {
-    font-size: 0.85rem;
-  }
-
-  .hero__stats {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    border-top: 0;
-  }
-
-  .stat {
-    padding: 0.9rem 0;
-    border-top: 1px solid var(--line);
-  }
-
-  .stat:nth-child(odd) {
-    padding-right: 1rem;
-  }
-
-  .stat + .stat {
-    padding-left: 0;
-    border-left: 0;
-  }
-
-  .stat:nth-child(even) {
-    padding-left: 1rem;
-    border-left: 1px solid var(--line);
-  }
-
   .section {
-    padding-block: 3.75rem;
-  }
-
-  .band {
     padding-block: 3.75rem;
   }
 
@@ -315,41 +171,13 @@
     font-size: clamp(2.05rem, 8vw, 3rem);
   }
 
-  .hero__actions .btn,
-  .closing__actions .btn {
-    width: 100%;
-  }
 
-  .hero__actions,
-  .closing__actions {
-    align-items: stretch;
-    gap: 0.7rem;
-  }
-
-  .hero__note {
-    align-items: flex-start;
-    font-size: 0.66rem;
-  }
-
-  .hero__annotation {
-    display: none;
-  }
-
-  .process__row,
   .pipeline__row {
     grid-template-columns: 2rem minmax(0, 1fr);
   }
 
   .pipeline__artefact {
     font-size: 0.68rem !important;
-  }
-
-  .metric-card {
-    padding: 1.25rem;
-  }
-
-  .metric-card__value {
-    font-size: 2.55rem;
   }
 
   .about-head__gpu {
@@ -567,35 +395,9 @@
     width: calc(100% - 28px);
   }
 
-  .site-header .brand__mark {
-    width: 24px;
-    height: 24px;
-  }
 
-  .site-header__cta {
-    display: none;
-  }
-
-  .hero__title {
-    font-size: clamp(2.7rem, 12.5vw, 3.5rem);
-  }
-
-  .hero__lede,
   .section__lede {
     font-size: 0.94rem;
-  }
-
-  .stat__value {
-    font-size: 1.55rem;
-  }
-
-  .stat__label {
-    font-size: 0.6rem;
-    line-height: 1.4;
-  }
-
-  .metric-card__value {
-    font-size: 2.35rem;
   }
 
   .model-card {

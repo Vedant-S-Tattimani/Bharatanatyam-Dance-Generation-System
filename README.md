@@ -1,20 +1,20 @@
 # Bharatanatyam Dance Generation System (Nritya)
 
-Nritya is a runnable research prototype that listens to uploaded music, estimates its pulse/tala/energy, and composes a Bharatanatyam animation from recorded adavu motion. A FastAPI server exposes both the JSON API and a no-build browser studio with a vendored Three.js renderer for the rigged dancer.
+Nritya is a runnable research prototype that listens to uploaded music, estimates its pulse/tala/energy, and composes a Bharatanatyam animation from recorded adavu motion. FastAPI exposes the JSON API and serves the built React/Vite frontend. The browser stage uses Three.js to retarget recorded landmarks to the dancer.
 
-> **Status:** End-to-end prototype implemented; earlier browser smoke-test evidence predates the default-3D change. The stage loads the locally auto-rigged 3D dancer by default and drives it from recorded `pose_world` landmarks; the procedural Canvas mannequin remains a fallback when the rig is unavailable. The rig is approximate and its inferred skin weights can distort the sculpt. Mudra and recorded-join priors are integrated. Musical accuracy is **unverified** (`0` human labels in `data/labels/`), and catalogue quality rules remain `PROVISIONAL`.
+> **Status:** Local research prototype. Uploaded songs drive the 3D dancer from recorded landmarks, with a 2D fallback. Motion Check compares the source landmarks with the animated rig at the same playback time. The character and transitions are approximate; musical and artistic accuracy remain unverified.
 
 ## What works today
 
-- Upload an audio or video file, or use the optional local demo excerpt.
+- Upload an audio file in Studio or use the optional local demo excerpt. The API also accepts supported video files.
 - Detect tempo, beats, sam/tala position, an energy contour, and a transparent intensity heuristic (`calm` / `flowing` / `bright` / `driving`). This is **not** an emotion classifier.
 - Plan beat-locked 8-beat phrases from the local adavu catalogue, with a small energy-aware bias toward vigorous or lyrical units.
 - Watch the rigged 3D dancer follow recorded `pose_world` landmarks in sync with the source audio. If the local rig is missing or fails to load, the procedural Canvas mannequin remains available as a 2D pose preview. Genuine hand landmarks are not synthesized.
 - Optionally rank phrases with a locally trained mudra classifier that reads those same detected landmarks. It is a bounded hand-shape prior, not an expert choreography generator.
 - Optionally rank phrase joins with a locally trained, source-held-out prior over recorded boundary-window motion. It is a bounded join-ordering cost, not expert choreography supervision, and it never synthesizes frames or hands.
-- The `Source sculpt · static` toggle controls the frame-0 turntable inset. The atlas inset is reference art only, never choreography or hand data. The local auto-rigged GLB loads by default when available; the stage reports when it falls back to the 2D pose preview.
+- Open **Motion check** on a generated 3D session to compare its recorded landmarks and replay the current phrase. Missing hand landmarks stay missing in the companion view. The experimental 75-joint character is for prepared clips and validation poses, not live uploaded songs.
 - Inspect beats, energy, phrase timeline, mudra-prior status, recorded-join-prior status, and quality metrics; download the full choreography JSON.
-- Export a standalone MP4 (first 45 seconds at 960×540 in the browser) when the source media was retained.
+- Record the browser’s 3D stage with retained source audio and download the video in a format supported by the browser (for example, WebM in Chrome). The separate server-rendered preview is not a capture of the 3D stage.
 - Reload recent jobs; older JSON-only jobs are shown without a broken audio source or disabled-by-context export.
 
 The dancer is assembled from retrieved and time-warped recorded adavu segments. It is **not** produced by a trained dance diffusion model, and no paired music-to-expert-Bharatanatyam choreography corpus was found. The trained model only selects among real recorded hand shapes.
@@ -22,7 +22,7 @@ The dancer is assembled from retrieved and time-warped recorded adavu segments. 
 ## Project layout
 
 - `backend/` — FastAPI app, audio analysis, catalogue builder, choreography planner, motion preview renderer, and tests.
-- `frontend/` — Static SPA (`index.html`, `assets/styles.css`, `assets/app.js`, `assets/dancer3d.js`, `assets/nritya-mark.svg`, and self-hosted `assets/fonts/`) served directly by FastAPI at `/`. `assets/portfolio.css` remains only as an empty deprecation stub. No npm build step; Three.js r160 and GLTFLoader are vendored under `assets/vendor/` with their MIT license.
+- `frontend/` — React, TypeScript, Vite, and Three.js. Editable UI in `src/`; production build in `dist/`; local artwork and fonts in `public/`. Old no-build assets in `assets/` remain for historical tooling.
 - `scripts/` — Inventory, catalogue build, extraction, beat diagnostics, scoring, render helpers, licensed Hugging Face download, mudra training, catalogue annotation, recorded-join-prior training, and deterministic renderer validation.
 - `data/imported_models/bharathanatyam-dancer/derived/` — Local-only static GLB, 4×4 transparent turntable atlas, auto-rigged skinned GLB, and retarget manifest derived from the supplied FBX. Gitignored.
 - `data/` — Local dataset, MediaPipe models, extracted motion, catalogue, boundary summaries, jobs, annotations, sample audio, imported model source, and scratch reports. Gitignored.
@@ -33,7 +33,7 @@ The dancer is assembled from retrieved and time-warped recorded adavu segments. 
 
 ### Frontend design
 
-The studio uses one dark design system in `frontend/assets/styles.css`, adapted from the Suno `DESIGN.md` direction in the Open Design library: a warm near-black canvas, Newsreader display serif, Manrope UI sans, a stage-gold accent, hairline borders, pill actions, and no drop shadows. Fonts are self-hosted OFL WOFF2 files under `frontend/assets/fonts/` with their licenses, so there is no runtime Google Fonts request. `assets/portfolio.css` is an empty deprecation stub, and every DOM ID used by `assets/app.js` is preserved.
+The [Ruri](https://ruri.framer.media/) reference informed the bold condensed type, paper-and-ink palette, numbered panels, and editorial layouts. Nritya uses its own dance content and local assets. Anton and Manrope are self-hosted with their font licenses. See the [review and verification notes](docs/nritya-ruri-motion-audit.md).
 
 ## Setup
 
@@ -80,11 +80,17 @@ The studio uses one dark design system in `frontend/assets/styles.css`, adapted 
    ```
    It writes `models/transition_prior.joblib`, `models/transition_prior.json`, and gitignored `data/catalogue/transition_features.json`. If any are absent, generation still works and `transition_planning.enabled` is `false`.
 9. Optional: if the supplied FBX-derived assets are present in `data/imported_models/bharathanatyam-dancer/derived/`, the server exposes `/api/reference-model`, `/api/reference-model/atlas`, and `/api/reference-model/glb`. The studio loads the locally auto-rigged 3D dancer by default and shows the labelled static frame-0 inset. The source FBX has no armature, actions, or textures; the rig was added locally with `data/scratch/blender_autorig_fbx.py`, has approximate skin weights, and may visibly distort. See `data/scratch/fbx_conversion_report.md`. Missing or unloadable rig assets fall back to the procedural 2D mannequin.
-10. Start the server:
+10. Build the React frontend, then run FastAPI from the repository root:
    ```powershell
+   Push-Location frontend
+   npm ci
+   npm run build
+   Pop-Location
    .venv\Scripts\python.exe -m uvicorn app.main:app --app-dir backend --host 127.0.0.1 --port 8000
    ```
 11. Open <http://127.0.0.1:8000/>. The API docs are at <http://127.0.0.1:8000/docs>.
+
+For frontend development, keep FastAPI on port 8000 and run `npm run dev -- --host 127.0.0.1` from `frontend/`. Use the local URL Vite prints. Do not expose this local research API publicly without a deployment review.
 
 ### Demo clip
 

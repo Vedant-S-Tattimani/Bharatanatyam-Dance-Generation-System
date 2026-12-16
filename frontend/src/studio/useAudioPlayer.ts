@@ -61,6 +61,7 @@ const LOOP_EDGE_GUARD_S = 0.08;
 const DROPPED_FRAME_MS = 50;
 
 export interface MasterClockStepInput {
+  waitingForAudioStart?: boolean;
   baseMediaS: number;
   basePerfMs: number;
   nowMs: number;
@@ -79,6 +80,9 @@ export interface MasterClockStepResult {
 
 /** Advance the deterministic master clock and apply synchronous loop/completion semantics. */
 export function computeMasterClockStep(input: MasterClockStepInput): MasterClockStepResult {
+  if (input.waitingForAudioStart) {
+    return { nextTimeS: 0, baseMediaS: 0, basePerfMs: input.nowMs, wrapped: false, completed: false };
+  }
   const rawTime =
     input.baseMediaS + ((input.nowMs - input.basePerfMs) / 1000) * input.playbackRate;
   const total = input.totalDurationS;
@@ -708,6 +712,11 @@ export function useAudioPlayer({
       const audio = audioRef.current;
       const total = resolveDuration();
       const step = computeMasterClockStep({
+        // play() may resolve while the media clock is still at zero.
+        waitingForAudioStart: Boolean(
+          audio && srcRef.current && !useSilentClockRef.current &&
+          audio.currentTime === 0 && timeRef.current === 0
+        ),
         baseMediaS: baseMediaSRef.current,
         basePerfMs: basePerfMsRef.current,
         nowMs: now,

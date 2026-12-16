@@ -37,7 +37,7 @@ import {
   type RecordedStageVideo,
   type StageRecorderHandle,
 } from '@/studio/exportVideo';
-import { buildSegments, estimateHandDepthScale, segmentIndexAt } from '@/studio/job';
+import { buildSegments, estimateHandDepthScale, playbackDuration, segmentIndexAt } from '@/studio/job';
 import { HistoryDialog } from '@/studio/HistoryDialog';
 import { Inspector } from '@/studio/Inspector';
 import { PhraseTimeline } from '@/studio/PhraseTimeline';
@@ -138,7 +138,7 @@ export default function Studio() {
   }, []);
 
   const player = useAudioPlayer({
-    fallbackDuration: job?.duration_s ?? 0,
+    fallbackDuration: job ? playbackDuration(job) : 0,
     initialLoop: false,
     onFrame: handleFrame,
   });
@@ -147,8 +147,8 @@ export default function Studio() {
     setSource,
     play: playAudio,
     pause: pauseAudio,
-    seek,
-    skip,
+    seek: seekAudio,
+    skip: skipAudio,
     toggle,
     setVolume,
     setMuted,
@@ -157,6 +157,16 @@ export default function Studio() {
     retryAudio,
   } = player;
 
+  const seek = useCallback((time: number) => {
+    stageRef.current?.resetMotion();
+    seekAudio(time);
+  }, [seekAudio]);
+
+  const skip = useCallback((seconds: number) => {
+    stageRef.current?.resetMotion();
+    skipAudio(seconds);
+  }, [skipAudio]);
+
   const segments = useMemo(() => (job ? buildSegments(job) : []), [job]);
   const currentIndex = segmentIndexAt(segments, player.currentTime);
   const activeSegment = currentIndex >= 0 ? segments[currentIndex] ?? null : null;
@@ -164,13 +174,18 @@ export default function Studio() {
     () => (job ? estimateHandDepthScale(job.frames) : 1),
     [job],
   );
-  const duration = player.duration > 0 ? player.duration : job?.duration_s ?? 0;
+  const duration = player.duration > 0 ? player.duration : job ? playbackDuration(job) : 0;
   const busy = isBusy(phase);
   const families = engine.catalogue?.confirmed_adavu_categories ?? [];
   const familiesPending = engine.loading;
   const talaLabel = job ? titleCase(job.tala) : titleCase(settings.tala);
   const sourceLabel = job?.audio_analysis.source_file ?? file?.name ?? 'No recording selected';
   const audioReady = Boolean(player.src);
+  const replayActivePhrase = useCallback(() => {
+    if (!audioReady || !activeSegment) return;
+    seek(activeSegment.start);
+    void playAudio();
+  }, [activeSegment, audioReady, playAudio, seek]);
 
   const loadWaveform = useCallback(async (url: string) => {
     waveformAbortRef.current?.abort();
@@ -638,6 +653,7 @@ export default function Studio() {
         onFramingChange={setFraming}
         handDepthScale={handDepthScale}
         activeSegment={activeSegment}
+      onReplayPhrase={audioReady && activeSegment ? replayActivePhrase : undefined}
         onSelectClipById={handleSelectClipById}
         onSelectValidationPose={handleSelectValidationPose}
         getSyncMetrics={player.getSyncMetrics}
@@ -763,9 +779,9 @@ export default function Studio() {
       />
       <header className="studio-bar">
         <div className="studio-bar__title">
-          <Eyebrow className="eyebrow--dark">AI Dance Studio</Eyebrow>
+          <Eyebrow className="eyebrow--dark">[ 01 ] / Choreography</Eyebrow>
           <div className="studio-bar__heading">
-            <h1>Studio</h1>
+            <h1>Studio.</h1>
             <span className="studio-bar__source" title={sourceLabel}>{sourceLabel}</span>
           </div>
         </div>
@@ -863,6 +879,7 @@ export default function Studio() {
               type="button"
               className={`studio-action${recording ? ' is-recording' : ''}`}
               onClick={toggleRecording}
+              aria-label={recording ? 'Stop recording' : 'Record video'}
               disabled={busy || (!recording && !audioReady)}
               title={recording ? 'Stop recording and save video' : 'Record live 3D WebGL stage video'}
             >
@@ -879,6 +896,8 @@ export default function Studio() {
               type="button"
               className="studio-action"
               onClick={() => setUploadOpen(true)}
+              aria-label="New recording"
+              aria-haspopup="dialog"
               disabled={busy || recording}
             >
               <Upload size={16} aria-hidden="true" />
@@ -889,6 +908,8 @@ export default function Studio() {
             type="button"
             className="studio-action"
             onClick={() => setHistoryOpen(true)}
+            aria-label="History"
+            aria-haspopup="dialog"
             disabled={busy || recording}
           >
             <Clock size={16} aria-hidden="true" />
@@ -898,6 +919,8 @@ export default function Studio() {
             type="button"
             className="studio-action"
             onClick={() => setSettingsOpen(true)}
+            aria-label="Settings"
+            aria-haspopup="dialog"
           >
             <Settings2 size={16} aria-hidden="true" />
             <span>Settings</span>
@@ -1096,10 +1119,9 @@ export default function Studio() {
             ) : (
               <div className="studio-idle-copy">
                 <Eyebrow className="eyebrow--dark">Before you begin</Eyebrow>
-                <h2>Nothing is generated until the engine answers.</h2>
+                <h2>Start with a recording.</h2>
                 <p>
-                  The stage on the left is a recorded resting pose, not a preview of invented
-                  choreography. Add audio to receive a real phrase timeline.
+                  The dancer holds a resting pose until your recording is ready. Once the engine has arranged the steps, press play to follow the sequence.
                 </p>
                 <ol className="studio-steps">
                   <li><span>01</span> Choose a recording and, if you know it, its tala.</li>
@@ -1124,7 +1146,7 @@ export default function Studio() {
           </aside>
         </div>
         <p className="studio-footnote">
-          NATYA AI retrieves recorded Bharatanatyam phrases from a local dataset and re-times them.
+          Nritya retrieves recorded Bharatanatyam phrases from a local dataset and re-times them.
           It does not generate new joint motion or claim artistic validation. Dataset CC BY-NC-ND 4.0.
         </p>
       </div>

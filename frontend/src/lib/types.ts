@@ -303,6 +303,7 @@ export interface DancerUpdateOptions {
   handDepthScale?: number;
   clockS?: number;
   idlePhase?: number;
+  snap?: boolean;
 }
 
 export interface PlannedFootStrikes {

@@ -1,5 +1,5 @@
 import { forwardRef, memo, useCallback, useEffect, useImperativeHandle, useRef, useState } from 'react';
-import { Eye, Grid3x3, Info, Maximize2, Minimize2, RotateCcw } from 'lucide-react';
+import { Eye, Grid3x3, Info, Maximize2, Minimize2, PanelRight, RotateCcw } from 'lucide-react';
 import type { Dancer3DApi as LegacyDancer3DApi } from '@/three/dancer3d';
 import type {
   ActiveRigMode,
@@ -25,6 +25,7 @@ import type { ChoreographyJob, MotionFrame, PhraseSegment } from '@/lib/types';
 
 export interface StudioStageHandle {
   renderAt: (time: number) => void;
+  resetMotion: () => void;
   getCanvas: () => HTMLCanvasElement | null;
 }
 
@@ -36,6 +37,7 @@ interface StudioStageProps {
   onFramingChange: (framing: StageFraming) => void;
   handDepthScale: number;
   activeSegment: PhraseSegment | null;
+  onReplayPhrase?: () => void;
   clipBundle?: ClipBundle | null;
   extraPoses?: ExtraPosesBundle | null;
   validationPose?: ValidationPoseSelection | null;
@@ -209,6 +211,7 @@ export const StudioStage = memo(forwardRef<StudioStageHandle, StudioStageProps>(
     onFramingChange,
     handDepthScale,
     activeSegment,
+    onReplayPhrase,
     clipBundle,
     extraPoses,
     validationPose,
@@ -223,6 +226,9 @@ export const StudioStage = memo(forwardRef<StudioStageHandle, StudioStageProps>(
   const viewportRef = useRef<HTMLDivElement>(null);
   const mountRef = useRef<HTMLDivElement>(null);
   const fallbackRef = useRef<HTMLCanvasElement>(null);
+  const motionCheckCanvasRef = useRef<HTMLCanvasElement>(null);
+  const checkDrawingRef = useRef(false);
+  const needsPoseSnapRef = useRef(true);
   const apiRef = useRef<AnyDancerApi | null>(null);
   const mountedRef = useRef(true);
   const lastFrameRef = useRef<MotionFrame | null>(null);
@@ -257,6 +263,7 @@ export const StudioStage = memo(forwardRef<StudioStageHandle, StudioStageProps>(
   );
   const [fallbackReason, setFallbackReason] = useState<string | null>(null);
   const [fullscreen, setFullscreen] = useState(false);
+  const [motionCheck, setMotionCheck] = useState(false);
   const [fullscreenError, setFullscreenError] = useState<string | null>(null);
   const [skeletonVisible, setSkeletonVisible] = useState(false);
   const [wireframe, setWireframe] = useState(false);
@@ -283,8 +290,8 @@ export const StudioStage = memo(forwardRef<StudioStageHandle, StudioStageProps>(
   getSyncMetricsRef.current = getSyncMetrics;
   getPlaybackStateRef.current = getPlaybackState;
 
-  // Phase 3G.3 backend compatibility boundary: live uploaded songs lack validated
-  // 75-bone joint mappings and stay on the verified 67-bone legacy renderer.
+  // Uploaded songs use landmark frames, not authored full-joint tracks.
+  // Keep the legacy upload renderer separate from the prepared character clips.
   const isLiveSongForLegacy = V2_CHARACTER_ENABLED && Boolean(job && !clipBundle && !validationPose);
   const desiredEngine: 'legacy67' | 'v2-75' =
     !V2_CHARACTER_ENABLED || isLiveSongForLegacy ? 'legacy67' : 'v2-75';
@@ -298,6 +305,17 @@ export const StudioStage = memo(forwardRef<StudioStageHandle, StudioStageProps>(
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
     drawPose(ctx, frame, rect.width, rect.height);
+  }, []);
+
+  const drawMotionCheck = useCallback((frame: MotionFrame) => {
+    const canvas = motionCheckCanvasRef.current;
+    if (!canvas) return;
+    const { width, height } = canvas.getBoundingClientRect();
+    if (width < 2 || height < 2) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    drawPose(ctx, frame, width, height);
+    canvas.dataset.frameTime = frame.t.toFixed(3);
   }, []);
 
   const flushHud = useCallback((time: number, force = false) => {
@@ -336,8 +354,8 @@ export const StudioStage = memo(forwardRef<StudioStageHandle, StudioStageProps>(
       lastTimeRef.current = time;
       const activeJob = jobRef.current;
       const frame = activeJob
-        ? findFrameAtTime(activeJob.frames, time) ?? idleFrame()
-        : idleFrame();
+        ? findFrameAtTime(activeJob.frames, time) ?? { ...idleFrame(), t: time }
+        : { ...idleFrame(), t: time };
       lastFrameRef.current = frame;
 
       const beat = activeJob ? beatAt(activeJob.audio_analysis.beats, time) : null;
@@ -350,10 +368,12 @@ export const StudioStage = memo(forwardRef<StudioStageHandle, StudioStageProps>(
         handDepthScale: handScaleRef.current,
         clockS: time,
         idlePhase: reduceMotionRef.current ? 0 : time,
+        snap: needsPoseSnapRef.current,
       };
 
       const activeApi = apiRef.current;
       if (viewRef.current === '3d' && activeApi) {
+        needsPoseSnapRef.current = false;
         if (isV2Api(activeApi)) {
           const fallback67 = activeApi.getActiveRigMode() === 'production-fallback-67';
           const activePose = validationPoseRef.current;
@@ -391,9 +411,10 @@ export const StudioStage = memo(forwardRef<StudioStageHandle, StudioStageProps>(
         drawFallback(frame);
       }
 
+      if (checkDrawingRef.current) drawMotionCheck(frame);
       flushHud(time, forceHud);
     },
-    [drawFallback, flushHud],
+    [drawFallback, drawMotionCheck, flushHud],
   );
 
   const renderAtRef = useRef(renderAt);
@@ -502,7 +523,11 @@ export const StudioStage = memo(forwardRef<StudioStageHandle, StudioStageProps>(
     return fallbackRef.current;
   }, []);
 
-  useImperativeHandle(ref, () => ({ renderAt, getCanvas }), [getCanvas, renderAt]);
+  const resetMotion = useCallback(() => {
+    needsPoseSnapRef.current = true;
+  }, []);
+
+  useImperativeHandle(ref, () => ({ renderAt, resetMotion, getCanvas }), [getCanvas, renderAt, resetMotion]);
 
   useEffect(() => {
     renderAt(lastTimeRef.current, true);
@@ -636,8 +661,9 @@ export const StudioStage = memo(forwardRef<StudioStageHandle, StudioStageProps>(
 
   useEffect(() => {
     apiRef.current?.resetHandContinuity();
+    resetMotion();
     renderAt(lastTimeRef.current);
-  }, [job, renderAt]);
+  }, [job, renderAt, resetMotion]);
 
   useEffect(() => {
     if (view === '2d' || status === 'fallback') {
@@ -666,6 +692,22 @@ export const StudioStage = memo(forwardRef<StudioStageHandle, StudioStageProps>(
   };
 
   const effectiveView = view === '3d' && status === 'ready' ? '3d' : '2d';
+  const canCompareMotion = Boolean(job && !clipBundle && !validationPose && effectiveView === '3d');
+  const showMotionCheck = canCompareMotion && motionCheck;
+  checkDrawingRef.current = showMotionCheck;
+
+  useEffect(() => {
+    const canvas = motionCheckCanvasRef.current;
+    if (!showMotionCheck || !canvas) return;
+    const draw = () => {
+      if (lastFrameRef.current) drawMotionCheck(lastFrameRef.current);
+    };
+    draw();
+    const observer = new ResizeObserver(draw);
+    observer.observe(canvas);
+    return () => observer.disconnect();
+  }, [drawMotionCheck, showMotionCheck]);
+
   const showFallbackNote = status === 'fallback';
   const showV2Tools = V2_CHARACTER_ENABLED && effectiveView === '3d' && rigMode !== 'legacy-67';
   const canFullscreen = typeof document !== 'undefined' && Boolean(document.fullscreenEnabled);
@@ -699,8 +741,8 @@ export const StudioStage = memo(forwardRef<StudioStageHandle, StudioStageProps>(
                   ? rigMode === 'phase3c2-75'
                     ? 'Phase 3C.2 · 75 DEF bones'
                     : rigMode === 'production-fallback-67'
-                      ? 'Fallback · 67-bone rig'
-                      : 'Live song · 67-bone rig'
+                      ? 'Fallback 3D stage'
+                      : 'Live song · 3D stage'
                   : '3D stage'}
             </span>
             {V2_CHARACTER_ENABLED && validationPose && rigMode === 'phase3c2-75' && (
@@ -729,6 +771,18 @@ export const StudioStage = memo(forwardRef<StudioStageHandle, StudioStageProps>(
                 2D
               </button>
             </div>
+
+            {canCompareMotion && (
+              <button
+                type="button"
+                className="stage__motion-toggle"
+                aria-pressed={showMotionCheck}
+                onClick={() => setMotionCheck((current) => !current)}
+              >
+                <PanelRight size={14} aria-hidden="true" />
+                Motion check
+              </button>
+            )}
 
             {effectiveView === '3d' && (
               <label className="stage__camera">
@@ -851,7 +905,7 @@ export const StudioStage = memo(forwardRef<StudioStageHandle, StudioStageProps>(
           <p className="stage__notice" role="status">
             <Info size={14} aria-hidden="true" />
             <span>
-              75-bone character unavailable: {fallbackReason}. Showing the 67-bone fallback rig.
+              75-bone character unavailable: {fallbackReason}. Showing the fallback 3D rig.
             </span>
             <button
               type="button"
@@ -865,7 +919,7 @@ export const StudioStage = memo(forwardRef<StudioStageHandle, StudioStageProps>(
         {isLiveSongForLegacy && effectiveView === '3d' && rigMode === 'legacy-67' && (
           <p className="stage__notice" role="status">
             <Info size={14} aria-hidden="true" />
-            Live generated choreography uses the verified 67-bone renderer.
+            Uploaded songs use the recorded-landmark renderer.
           </p>
         )}
         {showFallbackNote && (
@@ -889,6 +943,21 @@ export const StudioStage = memo(forwardRef<StudioStageHandle, StudioStageProps>(
           <p className="stage__notice stage__notice--error" role="alert">{fullscreenError}</p>
         )}
       </div>
+      {showMotionCheck && (
+        <section className="stage__motion-check" aria-label="Motion check · recorded landmarks">
+          <header className="stage__motion-head">
+            <strong>Recorded landmarks</strong>
+            <span>Same playback time</span>
+          </header>
+          <canvas ref={motionCheckCanvasRef} className="stage__motion-canvas" aria-hidden="true" />
+          <div className="stage__motion-note">
+            <p>Compare the tracked pose with the 3D dancer. Untracked hands are not drawn here.</p>
+            <button type="button" className="stage__motion-replay" disabled={!onReplayPhrase} onClick={onReplayPhrase}>
+              Replay this phrase
+            </button>
+          </div>
+        </section>
+      )}
       <p className="visually-hidden" aria-live="polite">
         {activeSegment
           ? `Now showing ${prettyAdavu(activeSegment.adavu)}, recorded phrase ${activeSegment.index + 1}.`
