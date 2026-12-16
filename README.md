@@ -172,3 +172,9 @@ Observed in this workspace after the final implementation edits:
 - CORS defaults to `http://127.0.0.1:8000` and `http://localhost:8000`; override with `NRITYA_CORS_ORIGINS`.
 - Job IDs are validated against `[A-Za-z0-9][A-Za-z0-9_-]{0,63}`, uploads are size-capped, and writes use atomic JSON replacement.
 - `POST /api/choreography/generate` and `POST /api/choreography/{job_id}/render` currently have **no authentication or rate limiting**, and saved jobs/sources are **not auto-pruned**. Add your own gateway/auth and a retention policy before exposing them beyond localhost.
+
+## Reference-inspired dancer preview
+
+See the [Bhairavi preview and evaluation](docs/nritya-bhairavi-evaluation.md)
+for the optional local dancer export, video soundtrack uploads, the static
+mudra experiment, and what a real choreography dataset must include.

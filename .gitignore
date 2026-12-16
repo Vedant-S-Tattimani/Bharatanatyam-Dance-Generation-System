@@ -30,6 +30,9 @@ out/
 # === Phase 3G local validation assets (do not commit; deploy as build artifacts) ===
 frontend/public/models/natya_dancer_fallback.glb
 frontend/public/models/nritya_dancer_v2.glb
+# Local Blender-derived preview exports and the owner's source assets are not distributed.
+frontend/public/models/nritya-bhairavi-style-v*.glb
+frontend/public/models/nritya-human-dancer-r*.glb
 frontend/public/clips/
 
 # === Environment & secrets ===

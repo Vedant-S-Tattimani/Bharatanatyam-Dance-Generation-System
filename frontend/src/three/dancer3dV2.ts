@@ -23,9 +23,10 @@ import {
 } from '@/three/clipLoader';
 import { loadLegacyFallbackRig, type LegacyFallbackRig } from '@/three/legacyFallback67';
 
+import { LiveHumanRig } from './liveHumanRetarget';
 export type StageFraming = 'full' | 'upper' | 'wide' | 'shoulder' | 'hands' | 'feet';
 export type QualityProfile = 'high' | 'low';
-export type ActiveRigMode = 'phase3c2-75' | 'production-fallback-67';
+export type ActiveRigMode = 'phase3c2-75' | 'nritya-human-75' | 'production-fallback-67';
 
 export interface ValidationPoseSelection {
   source: 'embedded' | 'extra';
@@ -88,6 +89,7 @@ export interface DancerUpdateOptionsWithSnap extends DancerUpdateOptions {
 }
 
 export interface LoadDancerOptions {
+  liveUploadModel?: boolean;
   mount: HTMLElement;
   modelUrl?: string;
   fallbackModelUrl?: string;
@@ -237,6 +239,7 @@ let currentFraming: StageFraming = 'full';
 let currentQuality: QualityProfile = 'high';
 let structureReport: GlbStructureReport | null = null;
 let wireframeEnabled = false;
+let liveHumanRig: LiveHumanRig | null = null;
 let isReady = false;
 
 let lastClockS = 0;
@@ -755,6 +758,7 @@ function disposeSceneMeshes(rootObj: THREE.Object3D): void {
 }
 
 function disposeExperimentalMeshData(): void {
+  liveHumanRig = null;
   mixer?.stopAllAction();
   if (modelRoot && mixer) mixer.uncacheRoot(modelRoot);
   if (skelHelper && scene) scene.remove(skelHelper);
@@ -814,7 +818,7 @@ async function load(options: LoadDancerOptions): Promise<LoadDancerResult> {
   userOnContextRestored = onContextRestored ?? null;
   mountEl = nextMount;
   currentQuality = qualityProfile;
-  activeRigMode = 'phase3c2-75';
+  activeRigMode = options.liveUploadModel ? 'nritya-human-75' : 'phase3c2-75';
   fallbackReason = null;
   contextLost = false;
 
@@ -906,8 +910,8 @@ async function load(options: LoadDancerOptions): Promise<LoadDancerResult> {
       if (obj instanceof THREE.Mesh) {
         obj.frustumCulled = false;
         const isBody = obj.name.includes('HumanBody');
-        obj.castShadow = isBody;
-        obj.receiveShadow = isBody;
+        obj.castShadow = isBody || Boolean(options.liveUploadModel);
+        obj.receiveShadow = isBody || Boolean(options.liveUploadModel);
         allMeshes.push(obj);
         if (obj instanceof THREE.SkinnedMesh) {
           allSkinnedMeshes.push(obj);
@@ -918,6 +922,8 @@ async function load(options: LoadDancerOptions): Promise<LoadDancerResult> {
         if (mat instanceof THREE.MeshStandardMaterial) {
           const lowMat = new THREE.MeshStandardMaterial({
             name: `${mat.name}_low`,
+            vertexColors: mat.vertexColors,
+            map: mat.map,
             color: mat.color.clone(),
             roughness: mat.name === 'Phase3A_Anatomy_Neutral' ? 0.56 : mat.roughness,
             metalness: mat.metalness,
@@ -926,12 +932,15 @@ async function load(options: LoadDancerOptions): Promise<LoadDancerResult> {
           const highMat = new THREE.MeshPhysicalMaterial({
             name: mat.name,
             color: mat.color.clone(),
+            vertexColors: mat.vertexColors,
+            map: mat.map,
+            normalMap: mat.normalMap,
             roughness: mat.name === 'Phase3A_Anatomy_Neutral' ? 0.52 : mat.roughness,
             metalness: mat.metalness,
             sheen: mat.name === 'Phase3A_Anatomy_Neutral' ? 0.16 : 0,
             sheenColor: new THREE.Color(0xffd2b8),
             sheenRoughness: 0.72,
-            clearcoat: mat.name === 'Eye_Realistic' ? 0.85 : 0.02,
+            clearcoat: options.liveUploadModel ? 0.06 : mat.name === 'Eye_Realistic' ? 0.85 : 0.02,
             clearcoatRoughness: mat.name === 'Eye_Realistic' ? 0.08 : 0.65,
             wireframe: wireframeEnabled,
           });
@@ -976,6 +985,7 @@ async function load(options: LoadDancerOptions): Promise<LoadDancerResult> {
       throw new Error('GLB skeleton failed IBM or weight-sum validation');
     }
 
+    if (options.liveUploadModel) liveHumanRig = new LiveHumanRig(resolveBone, allSkinnedMeshes);
     mixer = new THREE.AnimationMixer(modelRoot);
     embeddedActions = gltf.animations.map((clip) => {
       const act = mixer!.clipAction(clip);
@@ -1233,7 +1243,17 @@ function update(frame: MotionFrame, options: DancerUpdateOptions = {}): void {
     setClipTime(Number(frame.t) || 0, options);
     return;
   }
-  applyLandmarkFrameFallback(frame, options);
+    if (liveHumanRig) {
+      const dt = liveHumanRig.update(frame, options);
+      lastClockS = Number(options.clockS ?? frame.t) || 0;
+      if (dt !== null) {
+        modelRoot?.updateMatrixWorld(true);
+        updateUniqueSkeletons();
+        updateFloorEffects(options, dt);
+      }
+    } else {
+      applyLandmarkFrameFallback(frame, options);
+    }
   verifyHotBonesNoNaN();
   renderScene();
 }
@@ -1491,6 +1511,7 @@ function snapshot(): unknown {
     masterClockS: Number(lastClockS.toFixed(4)),
     root: [rootPos.x, rootPos.y, rootPos.z].map((n) => Number(n.toFixed(4))),
     morphs: getMorphInfluences(),
+    liveRetarget: liveHumanRig?.diagnostics ?? null,
     structure: structureReport,
     perf: getPerfSnapshot(),
   };
@@ -1547,6 +1568,7 @@ function setVisible(active: boolean): void {
 }
 
 function resetHandContinuity(): void {
+  liveHumanRig?.reset();
   footContact.L.reset();
   footContact.R.reset();
 }

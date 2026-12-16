@@ -32,14 +32,14 @@ interface UploadCardProps {
   onCancel: () => void;
 }
 
-export const ACCEPTED_AUDIO =
-  '.mp3,.wav,.m4a,.flac,.ogg,.aac,audio/mpeg,audio/wav,audio/mp4,audio/flac,audio/ogg,audio/aac';
+export const ACCEPTED_RECORDINGS = '.mp3,.wav,.m4a,.flac,.ogg,.aac,.mp4,.mov,.mkv,.webm';
+export const isVideoRecording = (name: string) => /\.(mp4|mov|mkv|webm)$/i.test(name);
 const MAX_BYTES = 500 * 1024 * 1024;
 
 export function validateAudioFile(file: File): string | null {
   const allowed = /\.(mp3|wav|m4a|flac|ogg|aac)$/i;
-  if (!allowed.test(file.name)) {
-    return 'Choose an audio file: MP3, WAV, M4A, FLAC, OGG, or AAC.';
+  if (!allowed.test(file.name) && !isVideoRecording(file.name)) {
+    return 'Choose a supported audio or video recording.';
   }
   if (file.size > MAX_BYTES) {
     return `That file is ${formatBytes(file.size)}. The engine accepts recordings up to 500 MB.`;
@@ -92,7 +92,7 @@ export function UploadCard({
             {file ? 'Ready to play.' : 'Add music.'}
           </h2>
         </div>
-        <span className="upload-card__badge">Audio only</span>
+        <span className="upload-card__badge">Soundtrack only</span>
       </div>
 
       <div
@@ -108,7 +108,7 @@ export function UploadCard({
           id={inputId}
           type="file"
           className="visually-hidden"
-          accept={ACCEPTED_AUDIO}
+          accept={ACCEPTED_RECORDINGS}
           onChange={(event) => {
             const selected = event.target.files?.[0];
             if (selected) onFile(selected);
@@ -121,12 +121,12 @@ export function UploadCard({
           </span>
           <span className="dropzone__body">
             <span className="dropzone__title">
-              {file ? file.name : 'Choose an audio file or drop it here'}
+              {file ? file.name : 'Choose an audio or video file'}
             </span>
             <span className="dropzone__meta">
               {file
                 ? `${formatBytes(file.size)}${fileDuration ? ` · ${formatTime(fileDuration)}` : ''} · choose another`
-                : 'MP3, WAV, M4A, FLAC, OGG, AAC · up to 500 MB'}
+                : 'MP3, WAV, M4A, FLAC, OGG, AAC, MP4, MOV, MKV, WebM · up to 500 MB'}
             </span>
           </span>
           {!file && <span className="dropzone__action">Browse</span>}
@@ -142,6 +142,10 @@ export function UploadCard({
           </button>
         )}
       </div>
+
+      {file && isVideoRecording(file.name) && (
+        <p className="upload-progress__note">Only the soundtrack drives the dance. Video frames are not used or kept.</p>
+      )}
 
       {!file && (
         <div className="demo-row">
@@ -176,7 +180,7 @@ export function UploadCard({
           <span className="settings-summary__sep" aria-hidden="true">·</span>
           <span>{settings.fps} fps</span>
           <span className="settings-summary__sep" aria-hidden="true">·</span>
-          <span>{durationLabel(settings.durationMode)}</span>
+          <span>{file && isVideoRecording(file.name) ? 'Full video soundtrack' : durationLabel(settings.durationMode)}</span>
           {settings.includeUnconfirmed && (
             <>
               <span className="settings-summary__sep" aria-hidden="true">·</span>
@@ -191,8 +195,12 @@ export function UploadCard({
         <div className="upload-progress" role="status">
           {phase === 'preparing' && (
             <>
-              <p className="upload-progress__title">Preparing the excerpt</p>
-              <p className="upload-progress__note">Trimming the first {settings.durationMode} seconds in this browser.</p>
+              <p className="upload-progress__title">Preparing recording</p>
+              <p className="upload-progress__note">
+                {file && isVideoRecording(file.name)
+                  ? 'Studio uses the full soundtrack, not the video frames.'
+                  : `Preparing the ${durationLabel(settings.durationMode).toLowerCase()} in this browser.`}
+              </p>
             </>
           )}
           {phase === 'uploading' && (

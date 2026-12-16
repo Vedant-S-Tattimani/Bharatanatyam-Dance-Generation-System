@@ -40,9 +40,11 @@ from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFi
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
+import soundfile as sf
 import torch
 
-from app.audio.analyzer import analyze_audio
+from app.audio.analyzer import UnreadableAudioError, analyze_audio
+from app.audio.tala import get_tala
 from app.catalogue.builder import build_catalogue, load_catalogue
 from app.motion.mudra import MudraClassifier, annotation_summary, load_annotations
 from app.motion.preview import render_choreography_video
@@ -59,6 +61,7 @@ JOB_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 ALLOWED_MEDIA_SUFFIXES = frozenset(
     {".wav", ".mp3", ".m4a", ".flac", ".ogg", ".aac", ".mp4", ".mov", ".mkv", ".webm"}
 )
+VIDEO_SUFFIXES = frozenset({".mp4", ".mov", ".mkv", ".webm"})
 MAX_UPLOAD_BYTES = 500 * 1024 * 1024
 UPLOAD_CHUNK_BYTES = 1024 * 1024
 SUMMARY_SUFFIX = ".summary.json"
@@ -238,6 +241,8 @@ def create_app(
     root: Path = ROOT,
     catalogue_path: Path | None = None,
     output_dir: Path | None = None,
+    *,
+    frontend_dist: Path | None = None,
 ) -> FastAPI:
     """Build and configure the FastAPI application instance."""
     tmp_dir = root / "data" / ".tmp"
@@ -245,7 +250,7 @@ def create_app(
     cat_path = catalogue_path or (root / "data" / "catalogue" / "catalogue.json")
     out_dir = output_dir or (root / "data" / "output")
     frontend_dir = root / "frontend"
-    dist_dir = frontend_dir / "dist"
+    dist_dir = frontend_dist if frontend_dist is not None else frontend_dir / "dist"
     assets_dir = frontend_dir / "assets"
     demo_audio_path = root / "data" / "samples" / "demo.mp3"
     model_path = root / "models" / "mudra_landmark_classifier.joblib"
@@ -407,13 +412,20 @@ def create_app(
             raise HTTPException(status_code=400, detail="Catalogue has zero phrase units.")
 
         suffix = _media_suffix(file.filename)
+        try:
+            get_tala(tala)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
         tmp_dir.mkdir(parents=True, exist_ok=True)
         out_dir.mkdir(parents=True, exist_ok=True)
         job_id = uuid.uuid4().hex[:12]
-        upload_stem = Path(file.filename or "").stem
+        upload_name = Path((file.filename or "").replace("\\", "/")).name
+        upload_stem = Path(upload_name).stem
         tmp_media = tmp_dir / f"{job_id}{suffix}"
         job_dir = out_dir / job_id
-        source_media = job_dir / f"source{suffix}"
+        video_upload = suffix in VIDEO_SUFFIXES
+        source_media = job_dir / ("source.wav" if video_upload else f"source{suffix}")
 
         # Always exclude matching source clip stem so dataset test songs never reuse their own motion
         excluded_set = {s.strip() for s in exclude_stems.split(",") if s.strip()}
@@ -431,8 +443,9 @@ def create_app(
             job_dir.mkdir(exist_ok=False)
             owns_job_dir = True
             _save_upload(file, tmp_media)
-            shutil.copyfile(tmp_media, source_media)
-            analysis, _, _ = analyze_audio(
+            if not video_upload:
+                shutil.copyfile(tmp_media, source_media)
+            analysis, audio, sample_rate = analyze_audio(
                 tmp_media,
                 tala_name=tala,
                 use_demucs=use_demucs,
@@ -440,6 +453,10 @@ def create_app(
                 tempo_scale=tempo_scale,
                 offset_ms=offset_ms,
             )
+            if video_upload:
+                # Keep only the decoded soundtrack; never retain an uploaded camera/video stream.
+                sf.write(str(source_media), audio, sample_rate, subtype="PCM_16")
+            analysis["source_file"] = upload_name
             allowed_set = {a.strip() for a in allowed_adavus.split(",") if a.strip()} or None
             mudra_annotations = load_annotations(root, mudra_annotation_path)
             choreo = plan_choreography(
@@ -458,6 +475,10 @@ def create_app(
             result = {"job_id": job_id, "audio_analysis": analysis, **choreo}
             response = _generation_response(result, analysis)
             _persist_generated_job(out_dir, job_id, result)
+        except UnreadableAudioError as exc:
+            if owns_job_dir:
+                shutil.rmtree(job_dir, ignore_errors=True)
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         except HTTPException:
             if owns_job_dir:
                 shutil.rmtree(job_dir, ignore_errors=True)

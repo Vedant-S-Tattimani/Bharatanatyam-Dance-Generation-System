@@ -25,21 +25,38 @@ SR = 22050
 HOP = 512
 
 
+class UnreadableAudioError(ValueError):
+    """No usable samples could be decoded from an upload."""
+
+
 def _extract_audio_to_wav(media_path: Path, out_wav: Path, sr: int = SR) -> None:
     """Extract mono WAV from audio or video file using ffmpeg when needed."""
+    video_upload = media_path.suffix.lower() in {".mp4", ".mov", ".mkv", ".webm"}
     ffmpeg = shutil.which("ffmpeg")
     if ffmpeg:
         cmd = [
             ffmpeg, "-y", "-v", "error",
             "-i", str(media_path),
-            "-vn", "-ac", "1", "-ar", str(sr),
+            "-map", "0:a:0", "-vn", "-ac", "1", "-ar", str(sr),
             "-f", "wav", str(out_wav),
         ]
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
-        if res.returncode == 0 and out_wav.is_file() and out_wav.stat().st_size > 0:
-            return
+        try:
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        except subprocess.TimeoutExpired:
+            if video_upload:
+                raise UnreadableAudioError("The video soundtrack took too long to decode. Try a shorter clip.") from None
+        else:
+            if res.returncode == 0 and out_wav.is_file() and out_wav.stat().st_size > 44:
+                return
+            if video_upload:
+                raise UnreadableAudioError("The video has no readable audio track. Try an MP4 or WebM with sound.")
+    if video_upload:
+        raise UnreadableAudioError("FFmpeg is needed to read a video soundtrack. Use an MP3 or WAV meanwhile.")
     # Fallback: librosa load & write
-    y, loaded_sr = librosa.load(str(media_path), sr=sr, mono=True)
+    try:
+        y, loaded_sr = librosa.load(str(media_path), sr=sr, mono=True)
+    except (sf.SoundFileError, EOFError, ValueError) as exc:
+        raise UnreadableAudioError("Cannot decode audio. Try a valid WAV or MP3 file.") from exc
     sf.write(str(out_wav), y, loaded_sr)
 
 
@@ -355,6 +372,8 @@ def analyze_audio(
     y_mix, y_perc, sep_backend, sep_detail = separate_percussion(
         audio_path, sr=sr, use_demucs=use_demucs, demucs_timeout=demucs_timeout
     )
+    if not len(y_mix) or not np.isfinite(y_mix).all():
+        raise UnreadableAudioError("The upload contains no usable audio samples.")
     duration_s = float(len(y_mix) / sr) if sr > 0 else 0.0
 
     onset_env = librosa.onset.onset_strength(y=y_perc, sr=sr, hop_length=HOP)

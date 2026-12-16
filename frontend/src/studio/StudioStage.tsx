@@ -54,6 +54,12 @@ function isV2Api(api: AnyDancerApi): api is V2Dancer3DApi {
 }
 
 const V2_CHARACTER_ENABLED = import.meta.env.VITE_NRITYA_CHARACTER_V2 === 'true';
+const BHAIRAVI_PREVIEW_ENABLED = import.meta.env.VITE_NRITYA_BHAIRAVI_PREVIEW === 'true';
+const LIVE_HUMAN_MODEL = BHAIRAVI_PREVIEW_ENABLED
+  ? '/models/nritya-bhairavi-style-v05.glb'
+  : import.meta.env.VITE_NRITYA_R08_PREVIEW === 'true'
+    ? '/models/nritya-human-dancer-r08.glb'
+    : undefined;
 
 const POSE_EDGES: Array<[number, number]> = [
   [0, 1], [1, 2], [2, 3], [3, 7],
@@ -290,11 +296,12 @@ export const StudioStage = memo(forwardRef<StudioStageHandle, StudioStageProps>(
   getSyncMetricsRef.current = getSyncMetrics;
   getPlaybackStateRef.current = getPlaybackState;
 
-  // Uploaded songs use landmark frames, not authored full-joint tracks.
-  // Keep the legacy upload renderer separate from the prepared character clips.
-  const isLiveSongForLegacy = V2_CHARACTER_ENABLED && Boolean(job && !clipBundle && !validationPose);
+  // The redesigned rig is a local optional asset. A fresh clone uses
+  // the bundled landmark renderer; prepared clips have a separate opt-in.
+  const hasLiveUpload = Boolean(job && !clipBundle && !validationPose);
+  const liveUploadEnabled = hasLiveUpload && Boolean(LIVE_HUMAN_MODEL);
   const desiredEngine: 'legacy67' | 'v2-75' =
-    !V2_CHARACTER_ENABLED || isLiveSongForLegacy ? 'legacy67' : 'v2-75';
+    liveUploadEnabled || (V2_CHARACTER_ENABLED && !hasLiveUpload) ? 'v2-75' : 'legacy67';
 
   const drawFallback = useCallback((frame: MotionFrame) => {
     const canvas = fallbackRef.current;
@@ -434,8 +441,8 @@ export const StudioStage = memo(forwardRef<StudioStageHandle, StudioStageProps>(
 
       setStatus('loading');
       try {
-        const useV2 =
-          import.meta.env.VITE_NRITYA_CHARACTER_V2 === 'true' && targetEngine === 'v2-75';
+        const useLiveHuman = liveUploadEnabled && !opts?.engineOverride;
+        const useV2 = useLiveHuman || (V2_CHARACTER_ENABLED && targetEngine === 'v2-75');
 
         if (!useV2) {
           const legacyMod = await import('@/three/dancer3d');
@@ -469,7 +476,10 @@ export const StudioStage = memo(forwardRef<StudioStageHandle, StudioStageProps>(
         activeEngineDisposeRef.current = () => v2Api.dispose();
         const result = await v2Api.load({
           mount,
-          modelUrl: opts?.modelUrl,
+          modelUrl: useLiveHuman ? LIVE_HUMAN_MODEL : opts?.modelUrl,
+          liveUploadModel: useLiveHuman,
+          // A clean checkout has this existing bundled asset, not the local fallback copy.
+          fallbackModelUrl: useLiveHuman ? '/models/natya_dancer.glb' : undefined,
           disableFallback: opts?.disableFallback,
           qualityProfile: qualityProfileRef.current,
           onContextLost: () => {
@@ -513,7 +523,7 @@ export const StudioStage = memo(forwardRef<StudioStageHandle, StudioStageProps>(
         return false;
       }
     },
-    [desiredEngine, drawFallback],
+    [desiredEngine, drawFallback, liveUploadEnabled],
   );
 
   const getCanvas = useCallback(() => {
@@ -737,8 +747,10 @@ export const StudioStage = memo(forwardRef<StudioStageHandle, StudioStageProps>(
             <span className="stage__chip">
               {effectiveView === '2d'
                 ? 'Landmark view'
-                : V2_CHARACTER_ENABLED
-                  ? rigMode === 'phase3c2-75'
+                : rigMode === 'nritya-human-75'
+                  ? 'Redesigned dancer'
+                  : V2_CHARACTER_ENABLED
+                    ? rigMode === 'phase3c2-75'
                     ? 'Phase 3C.2 · 75 DEF bones'
                     : rigMode === 'production-fallback-67'
                       ? 'Fallback 3D stage'
@@ -794,6 +806,9 @@ export const StudioStage = memo(forwardRef<StudioStageHandle, StudioStageProps>(
                   <option value="full">Full body</option>
                   <option value="upper">Upper body</option>
                   <option value="wide">Wide stage</option>
+                  {BHAIRAVI_PREVIEW_ENABLED && rigMode === 'nritya-human-75' && !showV2Tools && (
+                    <option value="hands">Hands &amp; expression</option>
+                  )}
                   {showV2Tools && (
                     <>
                       <option value="shoulder">Shoulder PSD</option>
@@ -912,14 +927,8 @@ export const StudioStage = memo(forwardRef<StudioStageHandle, StudioStageProps>(
               className="stage__notice-btn"
               onClick={() => void initStageRig()}
             >
-              Retry Phase 3C.2
+              Retry 3D model
             </button>
-          </p>
-        )}
-        {isLiveSongForLegacy && effectiveView === '3d' && rigMode === 'legacy-67' && (
-          <p className="stage__notice" role="status">
-            <Info size={14} aria-hidden="true" />
-            Uploaded songs use the recorded-landmark renderer.
           </p>
         )}
         {showFallbackNote && (

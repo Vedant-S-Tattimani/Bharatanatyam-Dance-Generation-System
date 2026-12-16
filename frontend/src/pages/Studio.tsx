@@ -45,7 +45,7 @@ import { isBusy, type StudioPhase } from '@/studio/phase';
 import { SettingsDialog } from '@/studio/SettingsDialog';
 import { StudioStage, type StudioStageHandle } from '@/studio/StudioStage';
 import { Transport } from '@/studio/Transport';
-import { UploadCard, validateAudioFile } from '@/studio/UploadCard';
+import { UploadCard, isVideoRecording, validateAudioFile } from '@/studio/UploadCard';
 import { useAudioPlayer } from '@/studio/useAudioPlayer';
 import { Waveform, type WaveformHandle } from '@/studio/Waveform';
 import {
@@ -366,7 +366,7 @@ export default function Studio() {
       setFileDuration(null);
       setUploadProgress(0);
       setPhase(job ? 'ready' : 'idle');
-      void readFileDuration(nextFile);
+      if (!isVideoRecording(nextFile.name)) void readFileDuration(nextFile);
     },
     [job, phase, readFileDuration],
   );
@@ -408,7 +408,7 @@ export default function Studio() {
 
     try {
       let uploadFile = file;
-      if (settings.durationMode !== 'full') {
+      if (settings.durationMode !== 'full' && !isVideoRecording(file.name)) {
         uploadFile = await trimAudioFile(file, Number(settings.durationMode));
       }
       if (controller.signal.aborted) throw new DOMException('Cancelled', 'AbortError');
